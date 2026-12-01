@@ -1,7 +1,8 @@
 import asyncio
 import ipaddress
 import socket
-from datetime import UTC
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 
 import main
 import pytest
@@ -720,28 +721,21 @@ def test_download_session_accepts_large_github_headers(monkeypatch):
     assert captured["max_field_size"] > 9217
 
 
-def with_limit(value, fn):
-    original = main.MAX_SOURCE_BYTES
-    main.MAX_SOURCE_BYTES = value
-    try:
-        return fn()
-    finally:
-        main.MAX_SOURCE_BYTES = original
-
-
 class TestDownloadCap:
     def test_content_within_limit_returned(self):
         _task, content, err = download([b"example.com\n", b"ads.example.com\n"])
         assert err is None
         assert content == b"example.com\nads.example.com\n"
 
-    def test_exact_limit_allowed(self):
-        _task, content, err = with_limit(12, lambda: download([b"x" * 6, b"y" * 6]))
+    def test_exact_limit_allowed(self, monkeypatch):
+        monkeypatch.setattr(main, "MAX_SOURCE_BYTES", 12)
+        _task, content, err = download([b"x" * 6, b"y" * 6])
         assert err is None
         assert len(content) == 12
 
-    def test_oversized_response_rejected(self):
-        _task, content, err = with_limit(10, lambda: download([b"x" * 6, b"y" * 6]))
+    def test_oversized_response_rejected(self, monkeypatch):
+        monkeypatch.setattr(main, "MAX_SOURCE_BYTES", 10)
+        _task, content, err = download([b"x" * 6, b"y" * 6])
         assert content is None
         assert err == "超过 10 字节上限"
 
@@ -762,60 +756,62 @@ class TestDownloadCap:
 
 
 class TestRetryPolicy:
-    def retry_with(self, status, headers=None, retries=2):
+    def retry_with(self, monkeypatch, status, headers=None):
         slept = []
-        original_sleep = asyncio.sleep
-        original_retries = main.RETRIES
-        main.RETRIES = retries
 
         async def fake_sleep(seconds):
             slept.append(seconds)
 
-        asyncio.sleep = fake_sleep
-        try:
-            session = FakeSession(FakeResponse(status, [b"x"], headers))
-            result = asyncio.run(main.download_one(session, TASK))
-        finally:
-            asyncio.sleep = original_sleep
-            main.RETRIES = original_retries
+        monkeypatch.setattr(main, "RETRIES", 2)
+        monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+        session = FakeSession(FakeResponse(status, [b"x"], headers))
+        result = asyncio.run(main.download_one(session, TASK))
         return session, result, slept
 
-    def test_404_not_retried(self):
-        _s, (_task, content, err), slept = self.retry_with(404)
+    def test_404_not_retried(self, monkeypatch):
+        session, (_task, content, err), slept = self.retry_with(monkeypatch, 404)
+        assert len(session.calls) == 1
         assert slept == []
         assert content is None
         assert err == "HTTP 404"
 
     @pytest.mark.parametrize("status", [408, 425, 429, 503])
-    def test_retryable_status_is_retried(self, status):
-        _s, _r, slept = self.retry_with(status)
+    def test_retryable_status_is_retried(self, monkeypatch, status):
+        session, _result, slept = self.retry_with(monkeypatch, status)
+        assert len(session.calls) == 3
         assert len(slept) == 2
 
-    def test_retry_after_seconds_honoured(self):
-        _s, _r, slept = self.retry_with(429, {"Retry-After": "30"})
+    def test_retry_after_seconds_honoured(self, monkeypatch):
+        _session, _result, slept = self.retry_with(monkeypatch, 429, {"Retry-After": "30"})
         assert slept == [30, 30]
 
-    def test_retry_after_over_budget_is_not_retried(self):
-        session, (_task, content, err), slept = self.retry_with(429, {"Retry-After": "3600"})
+    def test_retry_after_over_budget_is_not_retried(self, monkeypatch):
+        session, (_task, content, err), slept = self.retry_with(monkeypatch, 429, {"Retry-After": "3600"})
         assert len(session.calls) == 1
         assert slept == []
         assert content is None
         assert "Retry-After" in (err or "")
 
-    def test_retry_after_zero_means_no_wait(self):
-        _s, _r, slept = self.retry_with(503, {"Retry-After": "0"})
+    def test_retry_after_zero_means_immediate_retry(self, monkeypatch):
+        session, _result, slept = self.retry_with(monkeypatch, 503, {"Retry-After": "0"})
+        assert len(session.calls) == 3
         assert slept == []
 
-    def test_retry_after_http_date(self):
-        from datetime import datetime, timedelta
-        from email.utils import format_datetime
+    def test_retry_after_http_date(self, monkeypatch):
+        now = datetime(2030, 1, 1, tzinfo=UTC)
 
-        when = datetime.now(UTC) + timedelta(seconds=20)
-        _s, _r, slept = self.retry_with(429, {"Retry-After": format_datetime(when)})
-        assert all(15 <= s <= 21 for s in slept), slept
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now.astimezone(tz)
 
-    def test_invalid_retry_after_falls_back(self):
-        _s, _r, slept = self.retry_with(429, {"Retry-After": "not-a-date"})
+        monkeypatch.setattr(main, "datetime", Clock)
+        when = now + timedelta(seconds=20)
+        _session, _result, slept = self.retry_with(monkeypatch, 429, {"Retry-After": format_datetime(when)})
+        assert slept == [20, 20]
+
+    def test_invalid_retry_after_falls_back(self, monkeypatch):
+        _session, _result, slept = self.retry_with(monkeypatch, 429, {"Retry-After": "not-a-date"})
         assert slept == [1, 2]
 
 
@@ -856,7 +852,7 @@ class TestSourceDisambiguation:
 
 
 class TestProcessGroupIpRouting:
-    def test_classical_ip_prefix_stripped_in_ipcidr_group(self):
+    def test_classical_ip_prefix_stripped_in_ipcidr_group(self, monkeypatch):
         group = {
             "path": "rulesets/direct/ipcidr/Owner/cn.txt",
             "policy": "direct",
@@ -864,13 +860,9 @@ class TestProcessGroupIpRouting:
             "members": [(0, {"url": "https://raw.githubusercontent.com/o/r/cn.txt"})],
         }
         raw = b"IP-CIDR,1.0.1.0/24\n1.0.2.0/23\n"
-        original = main.atomic_write
         written = {}
-        main.atomic_write = lambda path, content: written.update({path: content})
-        try:
-            count, errors = main.process_group(group, {0: raw})
-        finally:
-            main.atomic_write = original
+        monkeypatch.setattr(main, "atomic_write", lambda path, content: written.update({path: content}))
+        count, errors = main.process_group(group, {0: raw})
         assert count == 2
         assert written[main.ensure_within_rulesets(group["path"])] == [
             "# Source: https://raw.githubusercontent.com/o/r/cn.txt",
@@ -890,26 +882,15 @@ class TestProcessGroupUnrecognizedGate:
             "sources": ["https://raw.githubusercontent.com/o/r/ads.txt"],
         }
 
-    def run_group(self, raw):
-        original = main.atomic_write
-        main.atomic_write = lambda path, content: None
-        try:
-            return main.process_group(self.make_group(), {0: raw})
-        finally:
-            main.atomic_write = original
+    def run_group(self, raw, monkeypatch):
+        monkeypatch.setattr(main, "atomic_write", lambda path, content: None)
+        return main.process_group(self.make_group(), {0: raw})
 
-    def test_classical_file_now_produces_rules(self):
+    def test_classical_file_now_produces_rules(self, monkeypatch):
         raw = b"DOMAIN-SUFFIX,a.com\nDOMAIN-SUFFIX,b.com\n"
-        count, errors = self.run_group(raw)
+        count, errors = self.run_group(raw, monkeypatch)
         assert count == 2
         assert errors["parse"] == []
-
-    def test_large_unrecognized_count_flagged(self):
-        lines = [f"bad line {i}" for i in range(25)] + ["good.com"]
-        raw = ("\n".join(lines) + "\n").encode()
-        count, errors = self.run_group(raw)
-        assert count is None
-        assert any("丢弃行合计占比" in reason for _src, reason in errors["parse"])
 
     def test_unexpressible_rules_fail_gate_without_writing(self, monkeypatch):
         lines = [f"DOMAIN-KEYWORD,ads-{i}.example.com" for i in range(25)] + ["good.com"]
@@ -922,35 +903,26 @@ class TestProcessGroupUnrecognizedGate:
         assert any("丢弃行合计占比" in reason for _src, reason in errors["parse"])
         assert writes == []
 
-    def test_small_unexpressible_count_only_warns(self):
+    def test_small_unexpressible_count_only_warns(self, monkeypatch):
         lines = [f"DOMAIN-KEYWORD,ads-{i}.example.com" for i in range(5)] + ["good.com"]
 
-        count, errors = self.run_group(("\n".join(lines) + "\n").encode())
+        count, errors = self.run_group(("\n".join(lines) + "\n").encode(), monkeypatch)
 
         assert count == 1
         assert not any("丢弃行合计占比" in reason for _src, reason in errors["parse"])
 
-    def test_gate_failure_does_not_write_output(self):
+    def test_unrecognized_gate_reports_source_url_without_writing(self, monkeypatch):
         lines = [f"bad line {i}" for i in range(25)] + ["good.com"]
         raw = ("\n".join(lines) + "\n").encode()
         written = []
-        original = main.atomic_write
-        main.atomic_write = lambda path, content: written.append(path)
-        try:
-            count, _errors = main.process_group(self.make_group(), {0: raw})
-        finally:
-            main.atomic_write = original
+        monkeypatch.setattr(main, "atomic_write", lambda path, content: written.append(path))
+        count, errors = main.process_group(self.make_group(), {0: raw})
+        flagged = [src for src, reason in errors["parse"] if "丢弃行合计占比" in reason]
         assert count is None
+        assert flagged == ["https://raw.githubusercontent.com/o/r/ads.txt"]
         assert written == []
 
-    def test_unrecognized_gate_entry_uses_source_url_not_path(self):
-        lines = [f"bad line {i}" for i in range(25)] + ["good.com"]
-        raw = ("\n".join(lines) + "\n").encode()
-        _count, errors = self.run_group(raw)
-        flagged = [src for src, reason in errors["parse"] if "丢弃行合计占比" in reason]
-        assert flagged == ["https://raw.githubusercontent.com/o/r/ads.txt"]
-
-    def test_unrecognized_gate_label_uses_contributing_member(self):
+    def test_unrecognized_gate_label_uses_contributing_member(self, monkeypatch):
         dead = "https://raw.githubusercontent.com/o/r/dead.txt"
         alive = "https://raw.githubusercontent.com/o/r/ads.txt"
         group = {
@@ -962,18 +934,14 @@ class TestProcessGroupUnrecognizedGate:
         }
         lines = [f"bad line {i}" for i in range(25)] + ["good.com"]
         raw = ("\n".join(lines) + "\n").encode()
-        original = main.atomic_write
-        main.atomic_write = lambda path, content: None
-        try:
-            count, errors = main.process_group(group, {1: raw})
-        finally:
-            main.atomic_write = original
+        monkeypatch.setattr(main, "atomic_write", lambda path, content: None)
+        count, errors = main.process_group(group, {1: raw})
         assert count is None
         assert errors["download"] == [(dead, "下载失败")]
         flagged = [src for src, reason in errors["parse"] if "丢弃行合计占比" in reason]
         assert flagged == [alive]
 
-    def test_header_only_lists_contributing_sources(self):
+    def test_header_only_lists_contributing_sources(self, monkeypatch):
         dead = "https://raw.githubusercontent.com/o/r/dead.txt"
         alive = "https://raw.githubusercontent.com/o/r/ads.txt"
         group = {
@@ -984,17 +952,13 @@ class TestProcessGroupUnrecognizedGate:
             "sources": [dead, alive],
         }
         written = {}
-        original = main.atomic_write
-        main.atomic_write = lambda path, content: written.update({path: content})
-        try:
-            count, errors = main.process_group(group, {1: b"good.com\n"})
-        finally:
-            main.atomic_write = original
+        monkeypatch.setattr(main, "atomic_write", lambda path, content: written.update({path: content}))
+        count, errors = main.process_group(group, {1: b"good.com\n"})
         assert count == 1
         assert written[main.ensure_within_rulesets(group["path"])] == ["# Source: " + alive, "good.com"]
         assert errors["download"] == [(dead, "下载失败")]
 
-    def test_header_skips_source_with_no_parsed_lines(self):
+    def test_header_skips_source_with_no_parsed_lines(self, monkeypatch):
         dead = "https://raw.githubusercontent.com/o/r/empty.txt"
         alive = "https://raw.githubusercontent.com/o/r/ads.txt"
         group = {
@@ -1005,39 +969,31 @@ class TestProcessGroupUnrecognizedGate:
             "sources": [dead, alive],
         }
         written = {}
-        original = main.atomic_write
-        main.atomic_write = lambda path, content: written.update({path: content})
-        try:
-            count, errors = main.process_group(group, {0: b"# comment only\n", 1: b"good.com\n"})
-        finally:
-            main.atomic_write = original
+        monkeypatch.setattr(main, "atomic_write", lambda path, content: written.update({path: content}))
+        count, errors = main.process_group(group, {0: b"# comment only\n", 1: b"good.com\n"})
         assert count == 1
         assert written[main.ensure_within_rulesets(group["path"])] == ["# Source: " + alive, "good.com"]
         # 非空 raw 但解析为空必须显式失败一次，不再静默通过
         assert errors["parse"] == [(dead, "未解析出任何行（疑似空规则集或格式变更）")]
 
-    def test_download_error_reason_is_preserved(self):
+    def test_download_error_reason_is_preserved(self, monkeypatch):
         group = self.make_group()
-        original = main.atomic_write
-        main.atomic_write = lambda path, content: None
-        try:
-            count, errors = main.process_group(group, {}, {0: "HTTP 404"})
-        finally:
-            main.atomic_write = original
+        monkeypatch.setattr(main, "atomic_write", lambda path, content: None)
+        count, errors = main.process_group(group, {}, {0: "HTTP 404"})
         assert count is None
         assert errors["download"] == [("https://raw.githubusercontent.com/o/r/ads.txt", "HTTP 404")]
 
-    def test_small_sample_ratio_only_warns(self):
+    def test_small_sample_ratio_only_warns(self, monkeypatch):
         lines = [f"bad line {i}" for i in range(5)] + ["good.com"]
         raw = ("\n".join(lines) + "\n").encode()
-        count, errors = self.run_group(raw)
+        count, errors = self.run_group(raw, monkeypatch)
         assert count == 1
         assert not any("丢弃行合计占比" in reason for _src, reason in errors["parse"])
 
-    def test_low_unrecognized_ratio_not_flagged(self):
+    def test_low_unrecognized_ratio_not_flagged(self, monkeypatch):
         lines = ["bad line"] + [f"good{i}.com" for i in range(50)]
         raw = ("\n".join(lines) + "\n").encode()
-        _count, errors = self.run_group(raw)
+        _count, errors = self.run_group(raw, monkeypatch)
         assert not any("丢弃行合计占比" in reason for _src, reason in errors["parse"])
 
 
@@ -1051,18 +1007,14 @@ class TestProcessGroupIpUnrecognizedGate:
             "sources": ["https://raw.githubusercontent.com/o/r/cn.txt"],
         }
 
-    def run_group(self, raw):
-        original = main.atomic_write
-        main.atomic_write = lambda path, content: None
-        try:
-            return main.process_group(self.make_group(), {0: raw})
-        finally:
-            main.atomic_write = original
+    def run_group(self, raw, monkeypatch):
+        monkeypatch.setattr(main, "atomic_write", lambda path, content: None)
+        return main.process_group(self.make_group(), {0: raw})
 
-    def test_large_invalid_cidr_count_flagged(self):
+    def test_large_invalid_cidr_count_flagged(self, monkeypatch):
         lines = [f"garbage row {i}" for i in range(25)] + ["1.0.1.0/24"]
         raw = ("\n".join(lines) + "\n").encode()
-        count, errors = self.run_group(raw)
+        count, errors = self.run_group(raw, monkeypatch)
         assert count is None
         flagged = [src for src, reason in errors["parse"] if "丢弃行合计占比" in reason]
         assert flagged == ["https://raw.githubusercontent.com/o/r/cn.txt"]
@@ -1078,18 +1030,18 @@ class TestProcessGroupIpUnrecognizedGate:
         assert any("丢弃行合计占比" in reason for _src, reason in errors["parse"])
         assert writes == []
 
-    def test_default_routes_are_not_unexpected_drops(self):
+    def test_default_routes_are_not_unexpected_drops(self, monkeypatch):
         lines = ["0.0.0.0/0"] * 25 + ["1.0.1.0/24"]
 
-        count, errors = self.run_group(("\n".join(lines) + "\n").encode())
+        count, errors = self.run_group(("\n".join(lines) + "\n").encode(), monkeypatch)
 
         assert count == 1
         assert not any("丢弃行合计占比" in reason for _src, reason in errors["parse"])
 
-    def test_low_invalid_ratio_not_flagged(self):
+    def test_low_invalid_ratio_not_flagged(self, monkeypatch):
         lines = ["garbage row"] + [f"10.{i}.0.0/16" for i in range(0, 100, 2)]
         raw = ("\n".join(lines) + "\n").encode()
-        count, errors = self.run_group(raw)
+        count, errors = self.run_group(raw, monkeypatch)
         assert count == 50
         assert not any("丢弃行合计占比" in reason for _src, reason in errors["parse"])
 
@@ -1154,12 +1106,6 @@ class TestEmptySourceParseErrors:
     def run_group(self, raw_by_index, monkeypatch):
         monkeypatch.setattr(main, "atomic_write", lambda *args: None)
         return main.process_group(self.group(), raw_by_index)
-
-    def test_one_empty_source_is_reported_while_other_is_kept(self, monkeypatch):
-        count, errors = self.run_group({0: b"# only comment\n", 1: b"good.com\n"}, monkeypatch)
-
-        assert count == 1
-        assert errors["parse"] == [(self.DEAD, self.REASON)]
 
     def test_all_sources_empty_report_each_member_exactly_once(self, monkeypatch):
         count, errors = self.run_group({0: b"# only comment\n", 1: b"! adblock comment\n"}, monkeypatch)

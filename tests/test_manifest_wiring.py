@@ -1,4 +1,5 @@
 import os
+from contextlib import ExitStack
 from pathlib import Path
 
 import main
@@ -110,55 +111,32 @@ class ReleaseRun:
         self.ci_build = ci_build
 
     def __enter__(self):
-        self._cwd = os.getcwd()
-        self._patch = pytest.MonkeyPatch()
-        self._saved = (
-            release_handler.REPO_ROOT,
-            release_handler.TARGET_CONFIG,
-            release_handler.CHANGE_DETECTION,
-            release_handler.KEEP_DAYS,
-            release_handler.run_gh,
-            release_handler.run_gh_bytes,
-            release_handler.load_last_hash,
-            release_handler.save_last_hash,
-        )
-        release_handler.REPO_ROOT = ""
-        release_handler.TARGET_CONFIG = {"merged-rules": ".txt", "merged-rules-mrs": ".mrs"}
-        release_handler.CHANGE_DETECTION = True
-        release_handler.KEEP_DAYS = 3
-        os.chdir(self.root)
-        state = ReleaseState(self.root, current_expected_tag())
-        self.state = state
-        self._patch.setenv("GITHUB_REPOSITORY", "rksk102/ruleset-foundry")
-        self._patch.setenv("GITHUB_REF", "refs/heads/main")
-        self._patch.delenv("PUBLISH_GUARD", raising=False)
-        if self.ci_build is None:
-            self._patch.delenv("GITHUB_ACTIONS", raising=False)
-        else:
-            run_id, attempt = self.ci_build
-            self._patch.setenv("GITHUB_ACTIONS", "true")
-            state.add_build(run_id, attempt, os.environ["GITHUB_SHA"])
-        release_handler.run_gh = state
-        release_handler.run_gh_bytes = state.bytes
-        release_handler.load_last_hash = lambda: None
-        release_handler.save_last_hash = lambda _hash: None
-        os.chdir(self.root)
+        with ExitStack() as stack:
+            patch = stack.enter_context(pytest.MonkeyPatch.context())
+            patch.setattr(release_handler, "REPO_ROOT", "")
+            patch.setattr(release_handler, "TARGET_CONFIG", {"merged-rules": ".txt", "merged-rules-mrs": ".mrs"})
+            patch.setattr(release_handler, "CHANGE_DETECTION", True)
+            patch.setattr(release_handler, "KEEP_DAYS", 3)
+            patch.chdir(self.root)
+            self.state = ReleaseState(self.root, current_expected_tag())
+            patch.setenv("GITHUB_REPOSITORY", "rksk102/ruleset-foundry")
+            patch.setenv("GITHUB_REF", "refs/heads/main")
+            patch.delenv("PUBLISH_GUARD", raising=False)
+            if self.ci_build is None:
+                patch.delenv("GITHUB_ACTIONS", raising=False)
+            else:
+                run_id, attempt = self.ci_build
+                patch.setenv("GITHUB_ACTIONS", "true")
+                self.state.add_build(run_id, attempt, os.environ["GITHUB_SHA"])
+            patch.setattr(release_handler, "run_gh", self.state)
+            patch.setattr(release_handler, "run_gh_bytes", self.state.bytes)
+            patch.setattr(release_handler, "load_last_hash", lambda: None)
+            patch.setattr(release_handler, "save_last_hash", lambda _hash: None)
+            self._patches = stack.pop_all()
         return self
 
     def __exit__(self, *exc):
-        (
-            release_handler.REPO_ROOT,
-            release_handler.TARGET_CONFIG,
-            release_handler.CHANGE_DETECTION,
-            release_handler.KEEP_DAYS,
-            release_handler.run_gh,
-            release_handler.run_gh_bytes,
-            release_handler.load_last_hash,
-            release_handler.save_last_hash,
-        ) = self._saved
-        self._patch.undo()
-        os.chdir(self._cwd)
-        return False
+        return self._patches.__exit__(*exc)
 
     def run(self):
         try:
@@ -176,15 +154,16 @@ class MergerRun:
         self.merges = merges
 
     def __enter__(self):
-        self._saved = (merger.SOURCE_DIR, merger.OUTPUT_DIR, merger.load_config)
-        merger.SOURCE_DIR = str(self.root / "rulesets")
-        merger.OUTPUT_DIR = str(self.root / "merged-rules")
-        merger.load_config = lambda: {"merges": self.merges}
+        with ExitStack() as stack:
+            patch = stack.enter_context(pytest.MonkeyPatch.context())
+            patch.setattr(merger, "SOURCE_DIR", str(self.root / "rulesets"))
+            patch.setattr(merger, "OUTPUT_DIR", str(self.root / "merged-rules"))
+            patch.setattr(merger, "load_config", lambda: {"merges": self.merges})
+            self._patches = stack.pop_all()
         return self
 
     def __exit__(self, *exc):
-        merger.SOURCE_DIR, merger.OUTPUT_DIR, merger.load_config = self._saved
-        return False
+        return self._patches.__exit__(*exc)
 
     def run(self):
         try:
@@ -254,7 +233,7 @@ class TestReleaseBaseline:
             assert run.run() == 1
             assert run.state.calls == []
 
-    def test_mrs_products_must_match_one_to_one(self, work_dir):
+    def test_mrs_products_must_match_one_to_one(self, work_dir, caplog):
         rulesets, merges = self.sample()
         txt = rulesets[:2] + merges
         mrs = mrs_of([rulesets[0], *merges])
@@ -262,9 +241,7 @@ class TestReleaseBaseline:
         with ReleaseRun(work_dir) as run:
             assert run.run() == 1
             assert run.state.calls == []
-        with ReleaseRun(work_dir), pytest.raises(manifest.ManifestError) as exc:
-            release_handler.verify_products()
-        assert "逐一对应" in str(exc.value)
+        assert "逐一对应" in caplog.text
 
     def test_consistent_products_pass_and_publish(self, work_dir):
         rulesets, merges = self.sample()
