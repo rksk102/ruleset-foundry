@@ -82,6 +82,10 @@ class ReleaseError(Exception):
     pass
 
 
+class _DraftAssetDownloadFailed(ReleaseError):
+    pass
+
+
 def expected_assets(asset_id):
     return {f"merged-rules-{asset_id}.zip", SHA256SUMS_NAME}
 
@@ -139,11 +143,27 @@ def parse_sha256sums(text):
     return entries
 
 
+def _parse_release_sums(raw, zip_name):
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeError as exc:
+        raise ValueError(f"{SHA256SUMS_NAME} 不是有效的 UTF-8") from exc
+    entries = parse_sha256sums(text)
+    lines = text.splitlines()
+    first_parts = lines[0].strip().split(None, 1) if lines else []
+    first_digest = first_parts[0].lower() if len(first_parts) == 2 else ""
+    first_path = first_parts[1].strip().replace("\\", "/") if len(first_parts) == 2 else ""
+    if first_path != zip_name or first_digest != entries.get(zip_name):
+        raise ValueError(f"{SHA256SUMS_NAME} 首行必须对应当前 ZIP")
+    return entries
+
+
 def local_product_hashes():
     entries = {}
     for folder, ext in TARGET_CONFIG.items():
         if not os.path.exists(folder):
             continue
+        folder_entries = {}
         for root, dirs, files in os.walk(folder):
             dirs[:] = [d for d in dirs if not d.startswith(".")]
             for file in files:
@@ -151,7 +171,8 @@ def local_product_hashes():
                     continue
                 path = os.path.join(root, file)
                 rel = os.path.relpath(path, REPO_ROOT).replace("\\", "/")
-                entries[rel] = file_sha256(path)
+                folder_entries[rel] = file_sha256(path)
+        entries.update(sorted(folder_entries.items()))
     return entries
 
 
@@ -293,20 +314,10 @@ def verify_release_reusable(release_tag, tag_id, *, records=None):
     if sums_digest and hashlib.sha256(sums_bytes).hexdigest() != sums_digest:
         return False, f"{SHA256SUMS_NAME} 自身 digest 不匹配"
     try:
-        sums_text = sums_bytes.decode("utf-8", errors="strict")
-    except UnicodeError:
-        return False, f"{SHA256SUMS_NAME} 不是有效的 UTF-8"
-    try:
-        sums_entries = parse_sha256sums(sums_text)
+        sums_entries = _parse_release_sums(sums_bytes, zip_name)
     except ValueError as e:
         return False, str(e)
-
-    lines = sums_text.splitlines()
-    first_parts = lines[0].strip().split(None, 1) if lines else []
-    first_digest = first_parts[0].lower() if len(first_parts) == 2 else ""
-    first_path = first_parts[1].strip().replace("\\", "/") if len(first_parts) == 2 else ""
-    if first_path != zip_name or first_digest != sums_entries.get(zip_name):
-        return False, f"{SHA256SUMS_NAME} 首行必须对应当前 ZIP"
+    first_digest = sums_entries[zip_name]
 
     zip_bytes = release_asset_bytes(
         release_tag, zip_name, MAX_ZIP_ASSET_BYTES, asset_id=records[zip_name]["id"] if records is not None else None
@@ -492,6 +503,55 @@ def latest_rules_release_tag():
     return None
 
 
+def _releases_for_cleanup():
+    raw = run_gh(["api", "repos/{owner}/{repo}/releases", "--paginate", "--slurp"])
+    if raw is None:
+        warning("  无法读取完整 Release 列表，本轮跳过清理")
+        return {}, False
+    try:
+        pages = json.loads(raw)
+    except ValueError as exc:
+        warning(f"  Release 列表无法解析，本轮跳过清理: {exc}")
+        return {}, False
+    if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
+        warning("  Release 列表分页结构无效，本轮跳过清理")
+        return {}, False
+
+    releases = {}
+    complete = True
+    for page in pages:
+        for record in page:
+            tag = record.get("tag_name") if isinstance(record, dict) else None
+            if not isinstance(tag, str) or not tag or tag != tag.strip():
+                warning("  Release 记录缺少有效 tag，跳过孤立 tag 对账")
+                complete = False
+                continue
+            try:
+                created_at = datetime.datetime.fromisoformat(record["created_at"])
+                if created_at.tzinfo is None:
+                    raise ValueError("Release 记录缺少时区")
+                if tag in releases:
+                    raise ValueError("Release tag 重复")
+            except (KeyError, TypeError, ValueError) as exc:
+                warning(f"  跳过无法确认的 Release 记录: {tag}（{exc}）")
+                created_at = None
+                complete = False
+            releases[tag] = created_at
+    return releases, complete
+
+
+def _delete_tag_without_release(tag):
+    releases, complete = _releases_for_cleanup()
+    if not complete or tag in releases:
+        warning(f"  无法确认对应 Release 不存在，保留 tag: {tag}")
+        return False
+    info(f"  删除自动 tag: {tag}")
+    if run_gh(["api", "-X", "DELETE", f"repos/{{owner}}/{{repo}}/git/refs/tags/{tag}"]) is None:
+        warning(f"  删除 tag 失败，留待下轮重试: {tag}")
+        return False
+    return True
+
+
 def cleanup_orphan_rules_tags(release_tags, current_tag, cutoff_time):
     raw = run_gh(
         [
@@ -522,11 +582,7 @@ def cleanup_orphan_rules_tags(release_tags, current_tag, cutoff_time):
             continue
         if created_at >= cutoff_time:
             continue
-        info(f"  删除孤立自动 tag: {tag}")
-        if run_gh(["api", "-X", "DELETE", f"repos/{{owner}}/{{repo}}/git/refs/tags/{tag}"]) is None:
-            warning(f"  删除孤立 tag 失败，留待下轮重试: {tag}")
-            continue
-        cleaned += 1
+        cleaned += _delete_tag_without_release(tag)
     if skipped:
         warning(
             f"  跳过 {len(skipped)} 个无法确认创建时间的孤立 tag: "
@@ -927,13 +983,14 @@ def zip_target_files(asset_id):
 
 def write_sha256sums(zip_name, file_map):
     """SHA256SUMS：zip 一行 + 各产物文件逐行，供用户 sha256sum -c 校验。"""
-    lines = [f"{file_sha256(zip_name)}  {zip_name}"]
-    for folder in TARGET_CONFIG:
-        for arcname in sorted(file_map.get(folder, [])):
-            rel = arcname.replace("\\", "/")
-            lines.append(f"{file_sha256(rel)}  {rel}")
-    atomic_write("SHA256SUMS", lines)
-    return "SHA256SUMS"
+    paths = [arcname.replace("\\", "/") for folder in TARGET_CONFIG for arcname in sorted(file_map.get(folder, []))]
+    return _write_release_sums(zip_name, file_sha256(zip_name), {path: file_sha256(path) for path in paths})
+
+
+def _write_release_sums(zip_name, zip_digest, product_hashes):
+    lines = [f"{zip_digest}  {zip_name}", *(f"{digest}  {path}" for path, digest in product_hashes.items())]
+    atomic_write(SHA256SUMS_NAME, lines)
+    return SHA256SUMS_NAME
 
 
 def generate_release_notes(tag_date, tag_time, file_map):
@@ -1227,59 +1284,21 @@ def _create_release_draft(tag, title, notes, record):
 def cleanup_old_releases(current_tag, now_utc=None):
     """清理超过 KEEP_DAYS 的自动 Release 与孤立 tag；失败只告警，不影响已完成的发布。"""
     info(f"清理 {KEEP_DAYS} 天前的旧 Release...")
-    releases_json = run_gh(["release", "list", "--limit", "200", "--json", "tagName,createdAt"])
-    if not releases_json:
-        return 0
-
-    listing_valid = True
-    try:
-        releases = json.loads(releases_json)
-    except (TypeError, ValueError) as e:
-        # 清理失败只告警不标红（下轮运行自愈）
-        warning(f"  旧 Release 清理失败: gh 返回的列表无法解析（{e}），本轮跳过清理")
-        releases = []
-        listing_valid = False
-    if not isinstance(releases, list):
-        warning("  旧 Release 清理失败: gh 返回的不是列表，本轮跳过清理")
-        releases = []
-        listing_valid = False
-
+    releases, complete = _releases_for_cleanup()
     cutoff_time = (now_utc or datetime.datetime.now(datetime.UTC)) - datetime.timedelta(days=KEEP_DAYS)
-    release_tags = {
-        rel.get("tagName")
-        for rel in releases
-        if isinstance(rel, dict) and isinstance(rel.get("tagName"), str)
-    }
-    can_reconcile_orphans = (
-        listing_valid
-        and len(releases) < 200
-        and all(isinstance(rel, dict) and isinstance(rel.get("tagName"), str) for rel in releases)
-    )
 
     cleaned = 0
-    for rel in releases:
-        try:
-            created_at = datetime.datetime.fromisoformat(rel["createdAt"])
-            if created_at.tzinfo is None:
-                raise ValueError("Release 记录缺少时区")
-            tag = rel["tagName"]
-        except (KeyError, AttributeError, TypeError, ValueError) as e:
-            warning(f"  跳过无法解析的 Release 记录: {rel!r}（{e}）")
+    for tag, created_at in releases.items():
+        if tag == current_tag or not RULES_TAG_RE.fullmatch(tag) or created_at is None or created_at >= cutoff_time:
             continue
-        if not isinstance(tag, str) or not RULES_TAG_RE.fullmatch(tag):
+        info(f"  删除旧 Release: {tag}")
+        if run_gh(["release", "delete", tag, "--yes"]) is None:
+            warning(f"  删除 Release 失败，跳过: {tag}")
             continue
-        if created_at < cutoff_time and tag != current_tag:
-            info(f"  删除旧 Release: {tag}")
-            if run_gh(["release", "delete", tag, "--yes"]) is None:
-                warning(f"  删除 Release 失败，跳过: {tag}")
-                continue
-            if run_gh(["api", "-X", "DELETE", f"repos/{{owner}}/{{repo}}/git/refs/tags/{tag}"]) is None:
-                warning(f"  删除 tag 失败，跳过计数（Release 已删，tag 残留）: {tag}")
-                continue
-            cleaned += 1
-    if can_reconcile_orphans:
-        cleaned += cleanup_orphan_rules_tags(release_tags, current_tag, cutoff_time)
-    elif listing_valid:
+        cleaned += _delete_tag_without_release(tag)
+    if complete:
+        cleaned += cleanup_orphan_rules_tags(releases.keys(), current_tag, cutoff_time)
+    else:
         warning("  Release 列表可能不完整，跳过孤立 tag 对账")
     if cleaned == 0:
         info("  无需清理")
@@ -1338,54 +1357,133 @@ def prepare_release_plan(tag, digest):
     return release, record, tag_object, assets
 
 
-def _delete_incomplete_draft_asset(draft, tag_object, asset):
-    _check_release_state(draft, tag_object)
+def _read_draft_asset_bytes(tag, asset):
     name = asset["name"]
-    if release_asset_records(draft["id"]).get(name) != asset:
-        raise ReleaseError(f"草稿资产 {name} 已变化，拒绝删除")
+    limit = MAX_SUMS_ASSET_BYTES if name == SHA256SUMS_NAME else MAX_ZIP_ASSET_BYTES
+    raw = release_asset_bytes(tag, name, limit, asset_id=asset["id"])
+    if raw is None:
+        raise _DraftAssetDownloadFailed(f"无法确认草稿资产 {name} 的完整字节，下载失败")
+    if len(raw) != asset["size"]:
+        raise ReleaseError(f"无法确认草稿资产 {name} 的完整字节")
+    digest = hashlib.sha256(raw).hexdigest()
+    if asset["digest"] is not None and asset["digest"] != f"sha256:{digest}":
+        raise ReleaseError(f"无法确认草稿资产 {name} 的字节与远端 digest 一致")
+    return raw, digest
+
+
+def _empty_starter(asset):
+    # 502 失败留下的 starter 空资产可删除；open 可能仍在接收字节。
+    return asset["state"] == "starter" and asset["size"] == 0 and asset["digest"] is None
+
+
+def _read_existing_draft_asset(tag, asset):
+    if asset is None or _empty_starter(asset):
+        return None, None
+    if asset["state"] != "uploaded":
+        raise ReleaseError(f"草稿资产 {asset['name']} 无法确认上传完成，拒绝替换")
+    return _read_draft_asset_bytes(tag, asset)
+
+
+def _plan_draft_repairs(tag, assets, paths):
+    tag_id = tag.removeprefix("rules-")
+    zip_name = f"merged-rules-{tag_id}.zip"
+    local_hashes = local_product_hashes()
+    if not local_hashes:
+        raise ReleaseError("本地没有可校验产物，拒绝修复草稿")
+    zip_bytes, zip_digest = _read_existing_draft_asset(tag, assets.get(zip_name))
+    sums_bytes, sums_digest = _read_existing_draft_asset(tag, assets.get(SHA256SUMS_NAME))
+    repairs = []
+    if zip_bytes is None or not verify_zip_content(zip_bytes, local_hashes)[0]:
+        repairs.append((zip_name, zip_digest))
+        zip_path, _ = zip_target_files(tag_id)
+        paths.append(zip_path)
+        replacement = Path(zip_path).read_bytes()
+        valid, why = verify_zip_content(replacement, local_hashes)
+        if not valid:
+            raise ReleaseError(f"新 ZIP 校验失败（{why}），拒绝修复草稿")
+        zip_digest = hashlib.sha256(replacement).hexdigest()
+    try:
+        sums_entries = _parse_release_sums(sums_bytes, zip_name) if sums_bytes is not None else {}
+    except ValueError:
+        sums_entries = {}
+    if sums_entries != {zip_name: zip_digest, **local_hashes}:
+        replacement_sums = _write_release_sums(zip_name, zip_digest, local_hashes)
+        paths.append(replacement_sums)
+        if Path(replacement_sums).stat().st_size > MAX_SUMS_ASSET_BYTES:
+            raise ReleaseError(f"新 {SHA256SUMS_NAME} 超出资源校验上限，拒绝修复草稿")
+        repairs.append((replacement_sums, sums_digest))
+    return repairs
+
+
+def _has_open_assets(assets):
+    return any(asset["state"] == "open" for asset in assets.values())
+
+
+def _wait_for_draft_uploads(release_id, assets):
+    if not _has_open_assets(assets):
+        return assets
+    why = "草稿资产仍处于上传中"
+    for _ in range(ASSET_CONFIRM_ATTEMPTS - 1):
+        time.sleep(ASSET_CONFIRM_DELAY)
+        try:
+            assets = release_asset_records(release_id)
+        except ReleaseError as exc:
+            why = str(exc)
+            continue
+        if not _has_open_assets(assets):
+            return assets
+        why = "草稿资产仍处于上传中"
+    raise ReleaseError(f"草稿资产校验失败（{why}），停止公开")
+
+
+def _delete_draft_asset(draft, tag_object, assets, name, bad_digest):
+    if not draft["draft"]:
+        raise ReleaseError("目标 Release 已公开，拒绝删除资产")
+    asset = assets[name]
+    _check_release_state(draft, tag_object)
+    if release_asset_records(draft["id"]) != assets:
+        raise ReleaseError(f"草稿资产记录已变化，拒绝删除 {name}")
+    if asset["state"] == "uploaded" and bad_digest is not None:
+        _, current_digest = _read_draft_asset_bytes(draft["tag_name"], asset)
+        if current_digest != bad_digest:
+            raise ReleaseError(f"草稿资产 {name} 字节已变化，拒绝删除")
+        _check_release_state(draft, tag_object)
+        if release_asset_records(draft["id"]) != assets:
+            raise ReleaseError(f"草稿资产记录已变化，拒绝删除 {name}")
+    elif not _empty_starter(asset):
+        raise ReleaseError(f"草稿资产 {name} 未确认损坏或处于空 starter 状态，拒绝删除")
     asset_id = asset["id"]
     if run_gh(["api", f"repos/{{owner}}/{{repo}}/releases/assets/{asset_id}", "--method", "DELETE"]) is None:
-        raise ReleaseError(f"无法清理未完成的草稿资产 {name}")
+        raise ReleaseError(f"无法清理草稿资产 {name}")
 
 
-def _complete_draft(tag, release, tag_object, assets, paths):
+def _complete_draft(tag, release, tag_object, assets, repairs, *, download_failure=None):
     if extra := sorted(set(assets) - expected_assets(tag.removeprefix("rules-"))):
         raise ReleaseError(f"草稿多出资产 {extra}，拒绝修改")
-    pending = []
-    for path in paths:
-        asset = assets.get(path)
-        if asset is None:
-            pending.append((path, None))
-        elif asset["state"] == "uploaded":
-            limit = MAX_SUMS_ASSET_BYTES if path == SHA256SUMS_NAME else MAX_ZIP_ASSET_BYTES
-            remote_bytes = release_asset_bytes(tag, path, limit, asset_id=asset["id"])
-            if remote_bytes is None or hashlib.sha256(remote_bytes).hexdigest() != file_sha256(path):
-                raise ReleaseError(f"草稿资产 {path} 无法和本轮字节对账，拒绝替换")
-        elif asset["state"] == "starter" and asset["size"] == 0 and asset["digest"] is None:
-            # 502 失败留下的 starter 空资产可删除；open 可能仍在接收字节。
-            pending.append((path, asset))
-        elif asset["state"] != "open":
-            raise ReleaseError(f"草稿资产 {path} 状态未知，拒绝替换")
-    for path, asset in pending:
-        if asset is not None:
-            _delete_incomplete_draft_asset(release, tag_object, asset)
+    remaining = assets.copy()
+    for path, bad_digest in repairs:
+        if path in remaining:
+            _delete_draft_asset(release, tag_object, remaining, path, bad_digest)
+            del remaining[path]
+    for path, _ in repairs:
         _upload_draft_asset(release, tag_object, path)
 
     for attempt in range(ASSET_CONFIRM_ATTEMPTS):
         try:
             assets = release_asset_records(release["id"])
             reusable, why = verify_release_reusable(tag, tag.removeprefix("rules-"), records=assets)
-            if any(asset["state"] == "open" for asset in assets.values()):
-                why = "草稿资产仍处于上传中"
         except ReleaseError as exc:
-            reusable, why = False, str(exc)
-        if reusable and not any(asset["state"] == "open" for asset in assets.values()):
-            break
-        if reusable:
-            why = "草稿资产仍处于上传中"
+            why = str(exc)
+        else:
+            if _has_open_assets(assets):
+                why = "草稿资产仍处于上传中"
+            elif reusable:
+                break
         if attempt + 1 < ASSET_CONFIRM_ATTEMPTS:
             time.sleep(ASSET_CONFIRM_DELAY)
     else:
+        if download_failure is not None:
+            why = f"{download_failure}，{why}"
         raise ReleaseError(f"草稿资产校验失败（{why}），停止公开")
     _check_release_state(release, tag_object)
     if release_asset_records(release["id"]) != assets:
@@ -1403,13 +1501,12 @@ def process_release(tag, digest, plan, tag_date, tag_time):
     tag_id = tag.removeprefix("rules-")
     if release is None or release["draft"]:
         paths = []
+        download_failure = None
         try:
-            uploaded = {name for name, asset in assets.items() if asset["state"] == "uploaded"}
-            if release is None or not expected_assets(tag_id) <= uploaded:
+            if release is None:
                 zip_file, file_map = zip_target_files(tag_id)
                 paths.append(zip_file)
                 paths.append(write_sha256sums(zip_file, file_map))
-            if release is None:
                 if record is None:
                     record, tag_object = draft_provenance(tag, digest, None, create=True)
                 notes = generate_release_notes(tag_date, tag_time, file_map)
@@ -1417,7 +1514,16 @@ def process_release(tag, digest, plan, tag_date, tag_time):
                 confirmed_record, confirmed_ref = draft_provenance(tag, digest, release)
                 if confirmed_record != record or confirmed_ref != tag_object:
                     raise ReleaseError("新建草稿与原目标 tag 的归属不一致")
-            assets = _complete_draft(tag, release, tag_object, assets, paths)
+                repairs = [(path, None) for path in paths]
+            else:
+                assets = _wait_for_draft_uploads(release["id"], assets)
+                repairs = []
+                if set(assets) <= expected_assets(tag_id):
+                    try:
+                        repairs = _plan_draft_repairs(tag, assets, paths)
+                    except _DraftAssetDownloadFailed as exc:
+                        download_failure = str(exc)
+            assets = _complete_draft(tag, release, tag_object, assets, repairs, download_failure=download_failure)
             release = {**release, "draft": False}
         finally:
             for path in paths:
