@@ -2,7 +2,7 @@
   "name": "ruleset-deps-merger",
   "url": "https://github.com/rksk102/ruleset-foundry",
   "redirect_url": "https://github.com/rksk102/ruleset-foundry",
-  "description": "Merge eligible Dependabot pull requests after exact-SHA policy and check validation.",
+  "description": "Merge Dependabot updates after repository policy and successful CI verification.",
   "public": false,
   "default_events": [],
   "default_permissions": {

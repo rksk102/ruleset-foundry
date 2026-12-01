@@ -21,6 +21,12 @@ def load_workflow(name):
     return yaml.safe_load((REPO / ".github" / "workflows" / name).read_text(encoding="utf-8"))
 
 
+def test_rules_pipeline_schedules_one_daily_build_and_keeps_manual_dispatch():
+    events = load_workflow("pipeline.yml")[True]
+    assert events["schedule"] == [{"cron": "37 21 * * *"}]
+    assert "skip_release" in events["workflow_dispatch"]["inputs"]
+
+
 def test_product_state_step_has_github_token():
     job = load_workflow("pipeline.yml")["jobs"]["publish"]
     step = next(s for s in job["steps"] if s.get("id") == "product-state")
@@ -310,22 +316,14 @@ def _dependency_policy():
     return yaml.safe_load((REPO / ".github" / "dependency-merge.yml").read_text(encoding="utf-8"))
 
 
-def test_dependency_merge_group_whitelist_is_subset_of_non_major_dependabot_groups():
+def test_dependency_merge_covers_every_dependabot_group_including_major_updates():
     allowed = set(_dependency_policy()["allowed_groups"])
     config = yaml.safe_load((REPO / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
-    non_major = set()
-    major = set()
+    groups = set()
     for entry in config["updates"]:
-        for name, group in (entry.get("groups") or {}).items():
-            types = set(group.get("update-types") or [])
-            assert types, f"分组 {name} 必须显式声明 update-types"
-            if "major" in types:
-                major.add(name)
-            else:
-                non_major.add(name)
-    assert allowed <= non_major
-    assert "github-actions" not in allowed
-    assert not allowed & major
+        groups.update((entry.get("groups") or {}).keys())
+    assert groups
+    assert allowed == groups
 
 
 def test_dependency_merge_required_checks_cover_all_ci_jobs():
@@ -368,9 +366,9 @@ def test_dependency_merge_has_single_writer_and_main_only_execution():
     assert not (REPO / ".github" / "workflows" / "dependabot-auto-merge.yml").exists()
     workflow = load_workflow("dependency-merge.yml")
     events = workflow[True]
+    assert set(events) == {"workflow_run", "workflow_dispatch"}
     assert events["workflow_run"]["workflows"] == ["CI", "CodeQL"]
     assert events["workflow_dispatch"]["inputs"]["dry_run"]["default"] is True
-    assert "schedule" in events
     assert workflow["concurrency"] == {"group": "dependency-merge", "cancel-in-progress": False}
 
     checkout = workflow["jobs"]["merge"]["steps"][0]
@@ -378,6 +376,20 @@ def test_dependency_merge_has_single_writer_and_main_only_execution():
     run = workflow["jobs"]["merge"]["steps"][-1]["run"]
     assert "--auto" not in run
     assert "--admin" not in run
+
+
+def test_dependency_merge_only_subscribes_to_allowed_dependabot_groups():
+    workflow = load_workflow("dependency-merge.yml")
+    trigger = workflow[True]["workflow_run"]
+    assert trigger["types"] == ["completed"]
+    allowed_groups = _dependency_policy()["allowed_groups"]
+    assert set(trigger["branches"]) == {f"dependabot/**/{group}" for group in allowed_groups}
+    assert "github.event.workflow_run.head_repository.full_name == github.repository" in workflow["jobs"]["merge"]["if"]
+    assert "github.event.workflow_run.actor.login == 'dependabot[bot]'" in workflow["jobs"]["merge"]["if"]
+    assert workflow["name"] == "ruleset-deps-merger"
+    assert next(
+        step for step in workflow["jobs"]["merge"]["steps"] if step.get("id") == "app-token"
+    )["name"] == "生成 ruleset-deps-merger 安装令牌"
 
 
 def _run_dependency_merge_step(
@@ -452,20 +464,19 @@ def test_dependency_merge_step_rejects_workflow_run_empty_head_sha(work_dir):
     assert "workflow_run.head_sha 为空" in result.stdout
 
 
-@pytest.mark.parametrize("dry_run", ["true", "false"])
-def test_dependency_merge_step_reconcile_passes_arguments(work_dir, dry_run):
+def test_dependency_merge_manual_reconcile_passes_arguments(work_dir):
     result, log = _run_dependency_merge_step(
         work_dir,
         "",
         "",
-        event_name="schedule",
+        event_name="workflow_dispatch",
         head_sha="",
         reconcile="true",
-        dry_run=dry_run,
+        dry_run="true",
     )
     assert result.returncode == 0, result.stderr
     assert "--reconcile" in log
-    assert f"--dry-run {dry_run}" in log
+    assert "--dry-run true" in log
     assert "--head-sha" not in log
 
 

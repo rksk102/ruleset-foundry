@@ -2,8 +2,7 @@ name: "规则构建流水线"
 
 on:
   schedule:
-    - cron: '0 19 * * *'
-    - cron: '0 8 * * *'
+    - cron: '37 21 * * *'
   workflow_dispatch:
     inputs:
       skip_release:

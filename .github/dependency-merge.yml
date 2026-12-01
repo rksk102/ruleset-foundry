@@ -5,6 +5,9 @@ allowed_authors:
   - dependabot[bot]
 allowed_groups:
   - python-dependencies
+  - python-dependencies-major
+  - github-actions
+  - github-actions-major
 required_checks:
   - lint
   - test

@@ -2,6 +2,7 @@
 
 import os
 import re
+import shlex
 import subprocess
 import tomllib
 from pathlib import Path
@@ -31,6 +32,21 @@ def scan_step(name):
 
 def args_lines(step):
     return [line.strip() for line in step["with"]["args"].splitlines() if line.strip()]
+
+
+def run_result_gate(work_dir, outcome):
+    check = scan_step("Check that the scan completed")
+    scanner_id = scan_step("Run scanner")["id"]
+    outcome_expression = f"${{{{ steps.{scanner_id}.outcome }}}}"
+    step_env = {key: outcome if value == outcome_expression else value for key, value in check.get("env", {}).items()}
+    return subprocess.run(
+        ["bash", "-e", "-c", check["run"]],
+        cwd=work_dir,
+        env={**os.environ, **step_env},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 def test_triggers_include_weekly_schedule_and_dispatch():
@@ -72,7 +88,8 @@ def test_all_github_actions_use_full_commit_shas():
 
 def test_scan_args_preserve_lockfile_and_output_contract():
     scanner = scan_step("Run scanner")
-    assert args_lines(scanner) == [
+    assert shlex.split(scanner["with"]["args"]) == [
+        "work_dir/osv-scan-entrypoint.sh",
         "--output=results.json",
         "--format=json",
         "--lockfile=uv.lock",
@@ -82,42 +99,92 @@ def test_scan_args_preserve_lockfile_and_output_contract():
     assert scanner["continue-on-error"] is True
 
 
+@pytest.mark.parametrize(
+    ("status", "diagnostic", "expected_status"),
+    [
+        ("0", "", 0),
+        ("1", "", 0),
+        ("1", "plugin failed", 1),
+        ("127", "", 127),
+        ("129", "API failed", 129),
+    ],
+    ids=["clean", "vulnerabilities", "vulnerabilities-with-error", "plugin-error", "api-error"],
+)
+def test_scanner_entrypoint_reports_usable_results_only_for_success_or_vulnerabilities(
+    work_dir, status, diagnostic, expected_status,
+):
+    scanner = scan_step("Run scanner")
+    scanner_args = scanner["with"]
+    fake_scanner = work_dir / "osv-scanner"
+    fake_scanner.write_text(
+        '#!/bin/bash\nprintf "%s\\n" "$SCAN_RESULTS" > results.json\n'
+        'printf "%s" "$SCAN_DIAGNOSTIC" >&2\nexit "$SCAN_STATUS"\n',
+        encoding="utf-8",
+    )
+    fake_scanner.chmod(0o755)
+    scan_results = (
+        '{"results":[{"packages":[{"vulnerabilities":[{"id":"CVE-2026-1234"}]}]}]}'
+        if status == "1"
+        else '{"results":[]}'
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{work_dir}:{os.environ['PATH']}",
+        "SCAN_STATUS": status,
+        "SCAN_DIAGNOSTIC": diagnostic,
+        "SCAN_RESULTS": scan_results,
+    }
+    prepare = scan_step("Prepare scanner entrypoint")
+    subprocess.run(["bash", "-e", "-c", prepare["run"]], cwd=work_dir, check=True)
+
+    result = subprocess.run(
+        [scanner_args["entrypoint"], *shlex.split(scanner_args["args"])],
+        cwd=work_dir, env=env, capture_output=True, text=True, check=False,
+    )
+
+    assert result.returncode == expected_status, result.stdout + result.stderr
+    assert (work_dir / "results.json").read_text(encoding="utf-8").strip() == scan_results
+    assert result.stderr == diagnostic
+    gate = run_result_gate(work_dir, "failure" if result.returncode else "success")
+    assert gate.returncode == (1 if expected_status else 0), gate.stdout + gate.stderr
+
+
 def test_result_gate_runs_after_scanner_before_reporter():
     steps = scan_job()["steps"]
     check = scan_step("Check that the scan completed")
+    reporter = scan_step("Run osv-scanner-reporter")
+    assert steps.index(scan_step("Prepare scanner entrypoint")) < steps.index(scan_step("Run scanner"))
     assert steps.index(scan_step("Run scanner")) < steps.index(check)
-    assert steps.index(check) < steps.index(scan_step("Run osv-scanner-reporter"))
+    assert steps.index(check) < steps.index(reporter)
     assert "if" not in check
-    assert "if" not in scan_step("Run osv-scanner-reporter")
+    assert "if" not in reporter
 
 
 @pytest.mark.parametrize(
-    ("content", "expected_code"),
+    ("content", "outcome", "expected_code"),
     [
-        (None, 1),
-        ("", 1),
-        ('{"results":[', 1),
-        ("[]", 1),
-        ("{}", 1),
-        ('{"results":{}}', 1),
-        ('{"results":[NaN]}', 1),
-        ('{"results":[]}', 0),
-        ('{"results":[{"source":{"path":"uv.lock"},"packages":[]}]}', 0),
+        (None, "success", 1),
+        ("", "success", 1),
+        ('{"results":[', "success", 1),
+        ("[]", "success", 1),
+        ("{}", "success", 1),
+        ('{"results":{}}', "success", 1),
+        ('{"results":[NaN]}', "success", 1),
+        ('{"results":[42]}', "success", 1),
+        ('{"results":[]}', "success", 0),
+        ('{"results":[]}', "failure", 1),
+        ('{"results":[{"source":{"path":"uv.lock"},"packages":[]}]}', "success", 0),
     ],
     ids=[
         "missing", "empty", "truncated", "not-object", "no-results",
-        "not-array", "non-json-number", "clean", "populated",
+        "not-array", "non-json-number", "non-object-result", "clean", "failed-scan", "populated",
     ],
 )
-def test_result_gate_rejects_unusable_scanner_output(work_dir, content, expected_code):
-    check = scan_step("Check that the scan completed")
+def test_result_gate_requires_success_and_usable_scanner_output(work_dir, content, outcome, expected_code):
     if content is not None:
         (work_dir / "results.json").write_text(content, encoding="utf-8")
 
-    result = subprocess.run(
-        ["bash", "-e", "-c", check["run"]], cwd=work_dir,
-        env={**os.environ, **check.get("env", {})}, capture_output=True, text=True, check=False,
-    )
+    result = run_result_gate(work_dir, outcome)
 
     assert result.returncode == expected_code, result.stdout + result.stderr
     if expected_code:

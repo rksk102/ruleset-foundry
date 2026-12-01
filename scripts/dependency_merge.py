@@ -3,10 +3,10 @@
 
 判定与执行边界：
 
-- 只读查询使用 ``gh pr view`` / ``gh pr list``，合并使用
+- 只读查询使用 ``gh pr view`` / ``gh pr list`` / ``gh api``，合并使用
   ``gh pr merge --merge --match-head-commit <sha>``，绝不使用 ``--auto`` / ``--admin``；
 - 所有 gh 调用都经过可替换 runner，测试注入假 runner，不访问网络；
-- ``statusCheckRollup`` 用于观察状态；必需 CI 另经 REST 核验 Actions App、精确 head 与同一 CI run，
+- ``statusCheckRollup`` 用于观察状态；必需 CI 另经 REST 核验 Actions App、精确 PR/head 与同一 CI attempt，
   ``--match-head-commit`` 负责兜底读取与合并之间的 head 漂移；
 - 已 MERGED 视为幂等成功，不再合并/评论；合并后回读确认 MERGED，评论失败只告警。
 
@@ -38,7 +38,8 @@ LIST_LIMIT = 100
 SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
 BRANCH_RE = re.compile(r"^dependabot/[^/]+(/[^/]+)+$")
 REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-COMMENT_MARKER = "<!-- dependency-merge:head-sha={sha} -->"
+COMMENT_MARKER = "<!-- ruleset-deps-merger:head-sha={sha} -->"
+BOT_NAME = "ruleset-deps-merger"
 MERGE_KIND = "merge"
 WAIT_KIND = "wait"
 BLOCK_KIND = "block"
@@ -133,6 +134,9 @@ class Decision:
     checks: dict[str, str] = field(default_factory=dict)
     already_merged: bool = False
     merged: bool = False
+    head_branch: str = ""
+    base_branch: str = ""
+    group: str = ""
 
 
 def _config_str(data, key):
@@ -331,6 +335,38 @@ class Gh:
         data = self._json(["api", f"repos/{self.repository}/actions/runs/{run_id}"])
         return data if isinstance(data, dict) else {}
 
+    def workflow_jobs(self, run_id, attempt):
+        pages = self._json(
+            [
+                "api",
+                f"repos/{self.repository}/actions/runs/{run_id}/attempts/{attempt}/jobs",
+                "--method",
+                "GET",
+                "-f",
+                "per_page=100",
+                "--paginate",
+                "--slurp",
+            ]
+        )
+        if not isinstance(pages, list) or not pages:
+            raise GhError("Actions jobs API 分页输出不是非空页列表")
+        jobs = {}
+        totals = set()
+        for page in pages:
+            entries = page.get("jobs") if isinstance(page, dict) else None
+            total = page.get("total_count") if isinstance(page, dict) else None
+            if not isinstance(entries, list) or type(total) is not int or total < 0:
+                raise GhError("Actions jobs API 分页输出缺少有效的 jobs 或 total_count")
+            totals.add(total)
+            for job in entries:
+                job_id = job.get("id") if isinstance(job, dict) else None
+                if type(job_id) is not int or job_id <= 0 or job_id in jobs:
+                    raise GhError("Actions jobs API 分页输出包含无效或重复的 job ID")
+                jobs[job_id] = job
+        if totals != {len(jobs)}:
+            raise GhError("Actions jobs API 分页输出与 total_count 不符")
+        return jobs.values()
+
     def comment_pr(self, number, body):
         self._run(["pr", "comment", str(number), "--repo", self.repository, "--body", body])
 
@@ -426,16 +462,14 @@ def evaluate_checks(states, config, optional_states=None):
 
 
 def allowed_group(head_branch, allowed_groups):
-    """返回 (命中的分组 | None, 原因)。只接受非 major 的明确分组分支。"""
+    """只匹配明确列入白名单的分组，兼容 Dependabot 的去重后缀。"""
     if not isinstance(head_branch, str) or not BRANCH_RE.fullmatch(head_branch):
         return None, f"分支 {head_branch!r} 不是 dependabot/<ecosystem>/<path>/<group> 形态"
-    if "-major" in head_branch:
-        return None, f"分支 {head_branch} 属于 major 更新分组"
     leaf = head_branch.rsplit("/", 1)[-1]
-    for group in allowed_groups:
+    for group in sorted(allowed_groups, key=len, reverse=True):
         if leaf == group or re.fullmatch(re.escape(group) + r"-[0-9a-f]{4,40}", leaf):
             return group, ""
-    return None, f"分支叶段 {leaf} 不属于允许的非 major 分组"
+    return None, f"分支叶段 {leaf} 不属于允许分组"
 
 
 def _same_repository(pr, repository):
@@ -455,16 +489,37 @@ def _same_repository(pr, repository):
     return True, ""
 
 
-def _actions_run_id(entry, repository):
+def _actions_job_ref(entry, repository):
+    details_url = entry.get("details_url")
+    if not isinstance(details_url, str):
+        return None
     match = re.fullmatch(
-        rf"https://github\.com/{re.escape(repository)}/actions/runs/([1-9][0-9]*)/job/[1-9][0-9]*",
-        entry.get("details_url") or "",
+        rf"https://github\.com/{re.escape(repository)}/actions/runs/([1-9][0-9]*)/job/([1-9][0-9]*)",
+        details_url,
     )
-    return int(match.group(1)) if match else None
+    return (int(match.group(1)), int(match.group(2))) if match else None
 
 
-def _trusted_ci_run(gh, rollup, config, head_sha):
-    """选择同一 head 上包含全部成功必需检查的最新可信 CI run。"""
+def _matches_run_pr(run, pr):
+    targets = run.get("pull_requests")
+    if not isinstance(targets, list) or len(targets) != 1 or not isinstance(targets[0], dict):
+        return False
+    target = targets[0]
+    base = target.get("base")
+    head = target.get("head")
+    return (
+        type(target.get("number")) is int
+        and target["number"] == pr.get("number")
+        and isinstance(base, dict)
+        and base.get("ref") == pr.get("baseRefName")
+        and isinstance(head, dict)
+        and head.get("ref") == pr.get("headRefName")
+        and head.get("sha") == pr.get("headRefOid")
+    )
+
+
+def _trusted_ci_run(gh, rollup, config, pr):
+    head_sha = pr["headRefOid"]
     runs = {}
     reasons = set()
     for entry in rollup:
@@ -482,44 +537,62 @@ def _trusted_ci_run(gh, rollup, config, head_sha):
         ):
             reasons.add(f"{name} 来源不可信")
             continue
-        run_id = _actions_run_id(entry, config.repository)
-        if run_id is None:
+        job_ref = _actions_job_ref(entry, config.repository)
+        if job_ref is None:
             reasons.add(f"{name} 缺少 Actions run 绑定")
             continue
-        runs.setdefault(run_id, []).append(entry)
+        run_id, job_id = job_ref
+        runs.setdefault(run_id, []).append((job_id, entry))
     if not runs:
         return None, sorted(reasons)[0] if reasons else "必需检查缺失"
     run_id = max(runs)
     run = gh.workflow_run(run_id)
-    if run.get("id") != run_id or run.get("head_sha") != head_sha:
+    if (
+        run.get("id") != run_id
+        or run.get("head_sha") != head_sha
+        or run.get("head_branch") != pr.get("headRefName")
+    ):
         return None, "CI run 与当前 head 不匹配"
     if run.get("path") != CI_WORKFLOW_PATH or run.get("name") != "CI":
         return None, "必需检查不属于预期 CI 工作流"
-    if _entry_state_check(run_id, runs[run_id], config) != PASS_KIND:
+    if run.get("event") != "pull_request" or not _matches_run_pr(run, pr):
+        return None, "CI run 未绑定当前 PR 和 base 的 pull_request 事件"
+    attempt = run.get("run_attempt")
+    if type(attempt) is not int or attempt <= 0:
+        return None, "CI run 缺少有效 attempt"
+    if run.get("status") != "completed" or run.get("conclusion") != "success":
+        return None, "最新可信 CI run 尚未完成并通过"
+    entries = runs[run_id]
+    states = rollup_states((entry for _, entry in entries), config)
+    if evaluate_checks(states, config, optional_states={})[0] != PASS_KIND:
         if reasons:
             return None, sorted(reasons)[0]
-        if len(runs) > 1 or any(
-            _entry_state_check(candidate, entries, config) == PASS_KIND
-            for candidate, entries in runs.items()
-        ):
+        if len(runs) > 1:
             return None, "必需检查不属于同一 CI run"
         return None, "最新可信 CI run 的必需检查未全部通过"
+    check_jobs = {(job_id, _entry_name(entry)) for job_id, entry in entries}
+    required_jobs = set()
+    for job in gh.workflow_jobs(run_id, attempt):
+        name = job.get("name")
+        if name not in config.required_checks:
+            continue
+        if (
+            job.get("run_id") != run_id
+            or type(job.get("run_attempt")) is not int
+            or job["run_attempt"] != attempt
+            or job.get("head_sha") != head_sha
+            or (job["id"], name) not in check_jobs
+            or job.get("status") != "completed"
+            or job.get("conclusion") != "success"
+        ):
+            return None, f"{name} 未在当前 CI attempt 中完成并通过来源核验"
+        required_jobs.add(name)
+    if required_jobs != set(config.required_checks):
+        return None, "当前 CI attempt 缺少必需 job"
     return run_id, ""
 
 
-def _entry_state_check(run_id, entries, config):
-    states = {}
-    for entry in entries:
-        name = _entry_name(entry)
-        state = _entry_state(entry)
-        if name in states and CHECK_SEVERITY[state] < CHECK_SEVERITY[states[name]]:
-            continue
-        states[name] = state
-    return evaluate_checks(states, config, optional_states={})[0]
-
-
-def evaluate_pr(pr, config, expected_sha=None, rollup=None, workflow_verifier=None):
-    """纯判定接受已核实的检查来源；真实 API 读取由 process_pr 注入。"""
+def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None):
     if not isinstance(pr, dict):
         raise GhError("gh 返回的 PR 数据不是对象")
     number = pr.get("number")
@@ -581,15 +654,17 @@ def evaluate_pr(pr, config, expected_sha=None, rollup=None, workflow_verifier=No
             return decide(WAIT_KIND, "mergeable=UNKNOWN，等待 GitHub 计算合并状态")
         return decide(WAIT_KIND, f"mergeable={mergeable}，暂不能直接合并")
 
-    verified_states = rollup_states(rollup, config) if rollup is not None else {}
+    rollup, source_reason = load_checks() if load_checks is not None else ((), "")
+    verified_states = rollup_states(rollup, config)
     check_kind, check_reason = evaluate_checks(verified_states, config, observed_states)
-    if check_kind == PASS_KIND and workflow_verifier is not None:
-        source_reason = workflow_verifier()
-        if source_reason:
-            return decide(WAIT_KIND, source_reason)
     if check_kind != PASS_KIND:
         return decide(check_kind, check_reason)
-    return decide(MERGE_KIND, f"满足合并条件（分支 {branch}，分组 {group}，head {head_sha}）")
+    if source_reason:
+        return decide(WAIT_KIND, source_reason)
+    return decide(
+        MERGE_KIND, f"满足合并条件（分支 {branch}，分组 {group}，head {head_sha}）",
+        head_branch=branch, base_branch=config.base_branch, group=group,
+    )
 
 
 def merge_and_confirm(gh, decision):
@@ -601,34 +676,36 @@ def merge_and_confirm(gh, decision):
 
 
 def comment_merged(gh, decision):
-    """合并后的通知评论；按 head SHA 标记去重，失败只警告。"""
+    """合并后的简短可识别通知；同一 HEAD 不重复评论。"""
     marker = COMMENT_MARKER.format(sha=decision.head_sha)
     try:
         if any(marker in body for body in gh.list_comments(decision.pr_number)):
             info(f"PR #{decision.pr_number} 已存在 head {decision.head_sha} 的合并评论，跳过")
             return
-        body = f"{marker}\n已由 dependency-merge 按 head `{decision.head_sha}` 直接合并。"
+        body = f"""{marker}
+### {BOT_NAME} 已合并
+
+`{decision.base_branch}` 的必需检查已通过，依赖分组 `{decision.group}` 已按提交 `{decision.head_sha[:12]}` 合并。
+"""
         gh.comment_pr(decision.pr_number, body)
     except GhError as exc:
         warning(f"PR #{decision.pr_number} 已合并，但写入评论失败（忽略）: {exc}")
 
 
+def _load_verified_checks(gh, config, pr):
+    rollup = gh.trusted_check_runs(pr["headRefOid"])
+    run_id, source_reason = _trusted_ci_run(gh, rollup, config, pr)
+    if run_id is not None:
+        rollup = [
+            entry for entry in rollup
+            if (job_ref := _actions_job_ref(entry, config.repository)) and job_ref[0] == run_id
+        ]
+    return rollup, source_reason
+
+
 def process_pr(gh, config, pr, expected_sha=None, dry_run=False):
-    if not isinstance(pr, dict):
-        raise GhError("gh 返回的 PR 数据不是对象")
-    if pr.get("state") == "MERGED":
-        return evaluate_pr(pr, config, expected_sha=expected_sha)
-    head_sha = pr.get("headRefOid")
-    rollup = None
-    if isinstance(head_sha, str) and SHA_RE.fullmatch(head_sha):
-        rollup = gh.trusted_check_runs(head_sha)
-        run_id, source_reason = _trusted_ci_run(gh, rollup, config, head_sha)
-        if run_id is not None:
-            rollup = [entry for entry in rollup if _actions_run_id(entry, config.repository) == run_id]
-    else:
-        source_reason = "head SHA 非法，无法读取可信检查"
     decision = evaluate_pr(
-        pr, config, expected_sha=expected_sha, rollup=rollup, workflow_verifier=lambda: source_reason
+        pr, config, expected_sha=expected_sha, load_checks=lambda: _load_verified_checks(gh, config, pr)
     )
     if decision.kind != MERGE_KIND or decision.already_merged:
         return decision
@@ -648,6 +725,8 @@ def run_single(gh, config, pr_number=None, head_branch=None, head_sha=None, dry_
         pr = gh.view_pr(pr_number)
     elif head_branch:
         prs = gh.list_open_prs(head=head_branch)
+        if not prs and head_sha and SHA_RE.fullmatch(head_sha):
+            return Decision(BLOCK_KIND, f"分支 {head_branch} 没有开放 PR，跳过该事件", head_sha=head_sha)
         if len(prs) != 1:
             raise GhError(f"按 head 分支 {head_branch} 找到 {len(prs)} 个开放 PR，无法唯一确定")
         pr = prs[0]
