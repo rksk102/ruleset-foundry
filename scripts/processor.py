@@ -169,18 +169,25 @@ def is_text_data(text):
     return not (text and non_printable / len(text) > 0.3)
 
 
-def explicit_base64_decode(text):
-    if len(text) < 20 or re.search(r"[^A-Za-z0-9+/=\s]", text[:256]):
+def explicit_base64_decode(text, rule_type="domain"):
+    minimum_length = 4 if rule_type == "ipcidr" else 20
+    if len(text) < minimum_length or re.search(r"[^A-Za-z0-9+/=\s]", text[:256]):
         return text
-    s = text.replace("\n", "").replace("\r", "").strip()
-    if " " in s or len(s) < 20:
+    encoded = text.replace("\n", "").replace("\r", "").strip()
+    if " " in encoded or len(encoded) < minimum_length:
         return text
+    if rule_type == "ipcidr" and "=" not in encoded:
+        encoded += "=" * (-len(encoded) % 4)
 
     try:
-        decoded_bytes = base64.b64decode(s, validate=True)
+        decoded_bytes = base64.b64decode(encoded, validate=True)
         decoded_str = safe_decode(decoded_bytes)
+        if not is_text_data(decoded_str):
+            return text
+        if rule_type == "ipcidr":
+            return decoded_str if _has_ipcidr_payload(decoded_str) else text
         has_yaml_head = any(_YAML_HEAD_RE.match(line) for line in decoded_str.splitlines())
-        if is_text_data(decoded_str) and (
+        if (
             ("\n" in decoded_str and not process_domain_detailed([text])[0])
             or has_yaml_head
             or _split_semantic_prefix(decoded_str)[0] is not None
@@ -336,8 +343,12 @@ def _expand_hosts_entries(lines):
     return result
 
 
-def parse_lines(raw_content):
-    content = explicit_base64_decode(raw_content.lstrip("\ufeff"))
+def parse_lines(raw_content, rule_type="domain"):
+    content = explicit_base64_decode(raw_content.lstrip("\ufeff"), rule_type=rule_type)
+    return _parse_rule_lines(content)
+
+
+def _parse_rule_lines(content):
     content_lines = content.splitlines()
     probe = []
     for raw in content_lines:
@@ -631,8 +642,17 @@ def _analyze_and_process_domain(lines, domain_kind="exact"):
                 stats["unrecognized"] += 1
                 continue
             head, _, port = s.rpartition(":")
-            if port.isdigit() and "." in head:
-                s = head
+            significant_port = port.lstrip("0")
+            if not (
+                "." in head
+                and port.isascii()
+                and port.isdecimal()
+                and 0 < len(significant_port) <= 5
+                and int(significant_port) <= 65535
+            ):
+                stats["unrecognized"] += 1
+                continue
+            s = head
 
         _record_domain(s, semantic, domain_kind, stats, valid_domains)
 
@@ -643,11 +663,19 @@ def process_domain_detailed(lines, domain_kind="exact"):
     return _analyze_and_process_domain(lines, domain_kind)
 
 
-def process_ip_detailed(lines):
-    candidates = []
+def _has_ipcidr_payload(content):
     stats = new_stats()
+    candidates = _ip_candidates(_parse_rule_lines(content), stats)
+    if not candidates or stats["unrecognized"] or stats["dropped_rule_type"]:
+        return False
+    for candidate in candidates:
+        utils.parse_ip_network(candidate, extract=True)
+    return True
+
+
+def _ip_candidates(lines, stats):
+    candidates = []
     stats["unrecognized"] = getattr(lines, "yaml_errors", 0)
-    dropped_default_routes = []
     for line in _expand_hosts_entries(lines):
         if isinstance(line, _HostsField):
             # hosts 字段不是规则语法：逐字段交给 CIDR 解析报错，而非重新分类
@@ -664,7 +692,13 @@ def process_ip_detailed(lines):
                 stats["unrecognized"] += 1
             continue
         stats["dropped_rule_type"][type_name] = stats["dropped_rule_type"].get(type_name, 0) + 1
+    return candidates
 
+
+def process_ip_detailed(lines):
+    stats = new_stats()
+    candidates = _ip_candidates(lines, stats)
+    dropped_default_routes = []
     result, cidr_errors = utils.flatten_ip_cidr(
         candidates, extract=True, dropped_default_routes=dropped_default_routes
     )
@@ -686,7 +720,7 @@ def main():
         return
 
     content = safe_decode(raw_bytes)
-    lines = parse_lines(content)
+    lines = parse_lines(content, rule_type=mode)
 
     if mode == "ipcidr":
         result, errors, stats = process_ip_detailed(lines)

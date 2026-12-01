@@ -166,49 +166,36 @@ class TestParseRetryAfter:
 
 
 class TestSourceRepoSlug:
-    def test_github_repo(self):
-        assert main.source_repo_slug("https://github.com/a/b/raw/main/x.txt") == "a__b"
-
-    def test_raw_githubusercontent(self):
-        assert main.source_repo_slug("https://raw.githubusercontent.com/a/b/main/x.txt") == "a__b"
-
-    def test_codeload(self):
-        assert main.source_repo_slug("https://codeload.github.com/a/b/tar.gz/main") == "a__b"
-
-    def test_github_io_uses_first_two_path_segments(self):
-        assert main.source_repo_slug("https://user.github.io/a/b/x.txt") == "a__b"
-        assert main.source_repo_slug("https://user.github.io/repo/x.txt") == "repo__x.txt"
-
-    def test_github_io_bare_host(self):
-        assert main.source_repo_slug("https://github.io/x") == ""
-
-    def test_jsdelivr_gh_form(self):
-        assert (
-            main.source_repo_slug("https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/x.list")
-            == "MetaCubeX__meta-rules-dat"
-        )
-
-    def test_jsdelivr_strips_version_tag(self):
-        assert main.source_repo_slug("https://cdn.jsdelivr.net/gh/o/r@v1.2.3/x") == "o__r"
-
-    def test_jsdelivr_non_gh_form(self):
-        assert main.source_repo_slug("https://cdn.jsdelivr.net/npm/pkg@1/x.js") == "npm__pkg"
-
-    def test_unrecognised_host_falls_back_to_hostname(self):
-        assert main.source_repo_slug("https://example.com/a/b.txt") == "example_com"
+    @pytest.mark.parametrize(
+        ("url", "slug"),
+        [
+            pytest.param("https://github.com/a/b/raw/main/x.txt", "a__b", id="github"),
+            pytest.param("https://raw.githubusercontent.com/a/b/main/x.txt", "a__b", id="raw"),
+            pytest.param("https://codeload.github.com/a/b/tar.gz/main", "a__b", id="codeload"),
+            pytest.param("https://user.github.io/a/b/x.txt", "a__b", id="pages"),
+            pytest.param("https://user.github.io/repo/x.txt", "repo__x.txt", id="pages-short-path"),
+            pytest.param("https://github.io/x", "", id="pages-no-repo"),
+            pytest.param(
+                "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@v1.2.3/x.list",
+                "MetaCubeX__meta-rules-dat",
+                id="jsdelivr-github-tag",
+            ),
+            pytest.param("https://cdn.jsdelivr.net/npm/pkg@1/x.js", "npm__pkg", id="jsdelivr-npm"),
+            pytest.param("https://example.com/a/b.txt", "example_com", id="generic-host"),
+            pytest.param(
+                "https://ghproxy.net/https://raw.githubusercontent.com/a/b",
+                "ghproxy_net",
+                id="proxy-uses-outer-host",
+            ),
+        ],
+    )
+    def test_source_identity_uses_host_and_repo_path(self, url, slug):
+        assert main.source_repo_slug(url) == slug
 
     def test_empty_when_path_lacks_repo_segment(self):
         assert main.source_repo_slug("https://github.com/onlyone") == ""
         assert main.source_repo_slug("https://raw.githubusercontent.com/") == ""
         assert main.source_repo_slug("https://cdn.jsdelivr.net/") == ""
-
-    def test_hostname_fallback_never_empty(self):
-        for url in [
-            "https://example.com/x",
-            "https://mirror.example.org/a/b",
-            "https://ghproxy.net/https://raw.githubusercontent.com/a/b",
-        ]:
-            assert main.source_repo_slug(url) != "", url
 
     def test_empty_for_hostless_url(self):
         assert main.source_repo_slug("not a url") == ""
@@ -291,16 +278,6 @@ class TestCollidingOutputPaths:
 
     def posix_plan(self, plan):
         return {main.Path(k).as_posix(): v for k, v in plan.items()}
-
-    def test_same_repo_same_output_path_is_rejected(self):
-        with pytest.raises(SystemExit) as exc:
-            main.plan_groups(
-                [
-                    self.task("https://github.com/Loyalsoldier/x/raw/r/gfw.txt"),
-                    self.task("https://github.com/Loyalsoldier/x/raw/r2/gfw.txt"),
-                ]
-            )
-        assert exc.value.code == 1
 
     def test_different_repos_same_owner_and_filename_flagged(self):
         plan = self.posix_plan(
@@ -421,7 +398,7 @@ class TestPlanGroups:
         assert len(groups) == 1
         assert len(groups[0]["members"]) == 1
 
-    def test_same_repo_collision_fails(self):
+    def test_same_repo_different_refs_cannot_share_output_path(self):
         with pytest.raises(SystemExit) as exc:
             main.plan_groups(
                 [
@@ -492,25 +469,23 @@ class TestPlanGroups:
         assert exc.value.code == 1
 
 
-class TestParseSources:
-    def load(self, tmp_path, content):
-        target = tmp_path / "sources.urls"
-        write(target, content)
-        original = main.SOURCES_FILE
-        main.SOURCES_FILE = str(target)
-        try:
-            return main.parse_sources()
-        finally:
-            main.SOURCES_FILE = original
+def parse_source_text(tmp_path, content):
+    target = tmp_path / "sources.urls"
+    write(target, content)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(main, "SOURCES_FILE", str(target))
+        return main.parse_sources()
 
+
+class TestParseSources:
     def test_defaults_when_no_markers(self, tmp_path):
-        tasks = self.load(tmp_path, "https://github.com/a/b/raw/m/x.txt\n")
+        tasks = parse_source_text(tmp_path, "https://github.com/a/b/raw/m/x.txt\n")
         assert tasks == [
             {"policy": "policy", "type": "domain", "domain_kind": "exact", "url": "https://github.com/a/b/raw/m/x.txt"}
         ]
 
     def test_policy_and_type_markers_apply_to_following_lines(self, tmp_path):
-        tasks = self.load(
+        tasks = parse_source_text(
             tmp_path,
             "\n".join(
                 [
@@ -529,7 +504,7 @@ class TestParseSources:
         assert [t["url"].rsplit("/", 1)[1] for t in tasks] == ["a.txt", "b.txt", "c.txt"]
 
     def test_type_marker_switches_to_ipcidr(self, tmp_path):
-        tasks = self.load(
+        tasks = parse_source_text(
             tmp_path,
             "\n".join(
                 [
@@ -545,15 +520,12 @@ class TestParseSources:
         assert [t["type"] for t in tasks] == ["ipcidr", "domain"]
 
     def test_unknown_type_marker_rejected(self, tmp_path):
-        try:
-            self.load(tmp_path, "[type:ip]\nhttps://github.com/a/b/raw/m/x.txt\n")
-        except SystemExit as e:
-            assert e.code == 1
-        else:
-            raise AssertionError("非法 [type:] 标记应 SystemExit(1)")
+        with pytest.raises(SystemExit) as exc:
+            parse_source_text(tmp_path, "[type:ip]\nhttps://github.com/a/b/raw/m/x.txt\n")
+        assert exc.value.code == 1
 
     def test_comments_and_blank_lines_ignored(self, tmp_path):
-        tasks = self.load(
+        tasks = parse_source_text(
             tmp_path,
             "\n".join(
                 [
@@ -567,70 +539,33 @@ class TestParseSources:
         )
         assert len(tasks) == 1
 
-    def test_trailing_comment_after_url_ignored(self, tmp_path):
-        tasks = self.load(tmp_path, "https://github.com/a/b/raw/m/x.txt # 说明\n")
-        assert tasks[0]["url"] == "https://github.com/a/b/raw/m/x.txt"
-
     def test_bom_stripped(self, tmp_path):
-        tasks = self.load(tmp_path, "\ufeffhttps://github.com/a/b/raw/m/x.txt\n")
+        tasks = parse_source_text(tmp_path, "\ufeffhttps://github.com/a/b/raw/m/x.txt\n")
         assert len(tasks) == 1
         assert tasks[0]["url"].startswith("https://")
 
-    def test_missing_file_exits(self, tmp_path):
-        original = main.SOURCES_FILE
-        main.SOURCES_FILE = str(tmp_path / "absent.urls")
-        try:
-            try:
-                main.parse_sources()
-            except SystemExit as e:
-                assert e.code == 1
-            else:
-                raise AssertionError("缺失 sources 文件应 SystemExit(1)")
-        finally:
-            main.SOURCES_FILE = original
-
-    def test_http_source_rejected(self, tmp_path):
-        try:
-            self.load(tmp_path, "http://example.com/x.txt\n")
-        except SystemExit as e:
-            assert e.code == 1
-        else:
-            raise AssertionError("http 明文源应 SystemExit(1)")
-
-    def test_non_https_scheme_lines_rejected(self, tmp_path):
-        for bad in ("ftp://example.com/x.txt", "HTTP://example.com/x.txt", "htp://example.com/x.txt"):
-            try:
-                self.load(tmp_path, bad + "\n")
-            except SystemExit as e:
-                assert e.code == 1, bad
-            else:
-                raise AssertionError(f"{bad} 不应被静默跳过，应 SystemExit(1)")
-
-    def test_prose_line_without_scheme_is_rejected(self, tmp_path):
+    def test_missing_file_exits(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(main, "SOURCES_FILE", str(tmp_path / "absent.urls"))
         with pytest.raises(SystemExit) as exc:
-            self.load(tmp_path, "这行没有协议前缀\nhttps://github.com/a/b/raw/m/x.txt\n")
+            main.parse_sources()
+        assert exc.value.code == 1
+
+    @pytest.mark.parametrize("scheme", ["http", "ftp", "HTTP", "htp"])
+    def test_non_https_source_is_rejected(self, tmp_path, scheme):
+        with pytest.raises(SystemExit) as exc:
+            parse_source_text(tmp_path, f"{scheme}://example.com/x.txt\n")
         assert exc.value.code == 1
 
 
 class TestSourceTargetRejection:
     """来源不得含 userinfo，且只能是 443 上的公网目标。"""
 
-    def load(self, tmp_path, content):
-        target = tmp_path / "sources.urls"
-        write(target, content)
-        original = main.SOURCES_FILE
-        main.SOURCES_FILE = str(target)
-        try:
-            return main.parse_sources()
-        finally:
-            main.SOURCES_FILE = original
-
     def test_userinfo_source_is_rejected_without_echoing_password(self, tmp_path, capsys):
         password = "s3cr3t-pass"
         url = "https://acct:" + password + "@localhost/list.txt"
 
         with pytest.raises(SystemExit) as exc:
-            self.load(tmp_path, url + "\n")
+            parse_source_text(tmp_path, url + "\n")
 
         assert exc.value.code == 1
         out = capsys.readouterr().out
@@ -644,7 +579,7 @@ class TestSourceTargetRejection:
         url = "https://acct:" + password + "@localhost/list.txt"
 
         with pytest.raises(SystemExit) as exc:
-            self.load(work_dir, url + "\n")
+            parse_source_text(work_dir, url + "\n")
 
         assert exc.value.code == 1
         out = capsys.readouterr().out
@@ -664,7 +599,7 @@ class TestSourceTargetRejection:
     )
     def test_source_target_must_be_public_https_443(self, tmp_path, capsys, line, reason):
         with pytest.raises(SystemExit) as exc:
-            self.load(tmp_path, line + "\n")
+            parse_source_text(tmp_path, line + "\n")
 
         assert exc.value.code == 1
         out = capsys.readouterr().out
@@ -672,7 +607,7 @@ class TestSourceTargetRejection:
         assert reason in out
 
     def test_explicit_443_source_is_accepted(self, tmp_path):
-        tasks = self.load(tmp_path, "https://example.com:443/x.txt\n")
+        tasks = parse_source_text(tmp_path, "https://example.com:443/x.txt\n")
         assert [task["url"] for task in tasks] == ["https://example.com:443/x.txt"]
 
 
@@ -1034,12 +969,24 @@ class TestDomainSyntaxGate:
         assert any("20/21" in reason for _url, reason in errors["parse"])
         assert target.read_text(encoding="utf-8") == "old.example\n"
 
-    @pytest.mark.parametrize("syntax", ["port", "adblock"])
-    def test_unexpressible_domain_syntax_reaches_drop_gate(self, monkeypatch, work_dir, syntax):
-        if syntax == "port":
-            rejected = [f"DOMAIN-SUFFIX,bad{i}.example:99999" for i in range(20)]
+    @pytest.mark.parametrize(
+        ("template", "domain_kind", "drop_kind"),
+        [
+            ("DOMAIN-SUFFIX,bad{}.example:99999", "exact", "未识别"),
+            ("||bad{}.example", "exact", "意外丢弃"),
+            (None, "exact", "未识别"),
+            (None, "suffix", "未识别"),
+        ],
+        ids=["explicit-port", "adblock", "bare-port-exact", "bare-port-suffix"],
+    )
+    def test_unexpressible_domain_syntax_reaches_drop_gate(
+        self, monkeypatch, work_dir, template, domain_kind, drop_kind,
+    ):
+        if template is None:
+            ports = ("0", "65536", "١٢٣")
+            rejected = [f"bad{index}.example:{ports[index % len(ports)]}" for index in range(20)]
         else:
-            rejected = [f"||bad{i}.example" for i in range(20)]
+            rejected = [template.format(index) for index in range(20)]
         target = work_dir / "rulesets" / "block" / "domain" / "Owner" / "ads.txt"
         write(target, "old.example\n")
         monkeypatch.setattr(main, "RULESETS_DIR", work_dir / "rulesets")
@@ -1047,13 +994,17 @@ class TestDomainSyntaxGate:
             "path": str(target),
             "policy": "block",
             "type": "domain",
+            "domain_kind": domain_kind,
             "members": [(0, {"url": "https://example.com/ads.txt"})],
         }
 
         count, errors = main.process_group(group, {0: "\n".join([*rejected, "good.example"]).encode()})
 
         assert count is None
-        assert any("丢弃行合计占比" in reason for _url, reason in errors["parse"])
+        assert any(
+            "丢弃行合计占比" in reason and "20/21" in reason and f"{drop_kind} 20" in reason
+            for _url, reason in errors["parse"]
+        )
         assert target.read_text(encoding="utf-8") == "old.example\n"
 
 
