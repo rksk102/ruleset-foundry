@@ -383,7 +383,11 @@ def test_dependency_merge_only_subscribes_to_allowed_dependabot_groups():
     trigger = workflow[True]["workflow_run"]
     assert trigger["types"] == ["completed"]
     allowed_groups = _dependency_policy()["allowed_groups"]
-    assert set(trigger["branches"]) == {f"dependabot/**/{group}" for group in allowed_groups}
+    assert set(trigger["branches"]) == {
+        pattern
+        for group in allowed_groups
+        for pattern in (f"dependabot/**/{group}", f"dependabot/**/{group}-[0-9a-f]+")
+    }
     assert "github.event.workflow_run.head_repository.full_name == github.repository" in workflow["jobs"]["merge"]["if"]
     assert "github.event.workflow_run.actor.login == 'dependabot[bot]'" in workflow["jobs"]["merge"]["if"]
     assert workflow["name"] == "ruleset-deps-merger"

@@ -6,9 +6,13 @@ on:  # zizmor: ignore[dangerous-triggers] 仅执行 main 代码并通过 App API
     types: [completed]
     branches:
       - 'dependabot/**/python-dependencies'
+      - 'dependabot/**/python-dependencies-[0-9a-f]+'
       - 'dependabot/**/python-dependencies-major'
+      - 'dependabot/**/python-dependencies-major-[0-9a-f]+'
       - 'dependabot/**/github-actions'
+      - 'dependabot/**/github-actions-[0-9a-f]+'
       - 'dependabot/**/github-actions-major'
+      - 'dependabot/**/github-actions-major-[0-9a-f]+'
   workflow_dispatch:
     inputs:
       pr_number:
