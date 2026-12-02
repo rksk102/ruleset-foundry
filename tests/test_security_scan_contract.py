@@ -90,8 +90,9 @@ def test_scan_args_preserve_lockfile_and_output_contract():
     scanner = scan_step("Run scanner")
     assert shlex.split(scanner["with"]["args"]) == [
         "work_dir/osv-scan-entrypoint.sh",
-        "--output=results.json",
+        "--output-file=results.json",
         "--format=json",
+        "--verbosity=error",
         "--lockfile=uv.lock",
         "--config=osv-scanner.toml",
     ]
@@ -108,7 +109,7 @@ def test_scan_args_preserve_lockfile_and_output_contract():
         ("127", "", 127),
         ("129", "API failed", 129),
     ],
-    ids=["clean", "vulnerabilities", "vulnerabilities-with-error", "plugin-error", "api-error"],
+    ids=["clean-with-warning", "vulnerabilities", "vulnerabilities-with-error", "plugin-error", "api-error"],
 )
 def test_scanner_entrypoint_reports_usable_results_only_for_success_or_vulnerabilities(
     work_dir, status, diagnostic, expected_status,
@@ -118,6 +119,9 @@ def test_scanner_entrypoint_reports_usable_results_only_for_success_or_vulnerabi
     fake_scanner = work_dir / "osv-scanner"
     fake_scanner.write_text(
         '#!/bin/bash\nprintf "%s\\n" "$SCAN_RESULTS" > results.json\n'
+        'if [[ "$SCAN_STATUS" == 0 && " $* " != *" --verbosity=error "* ]]; then\n'
+        '    printf "%s\\n" "Warning: scan completed with a warning" >&2\n'
+        'fi\n'
         'printf "%s" "$SCAN_DIAGNOSTIC" >&2\nexit "$SCAN_STATUS"\n',
         encoding="utf-8",
     )
