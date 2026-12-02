@@ -1,6 +1,5 @@
 """路径基准与空跑门禁：产物校验不得在没有产物时通过，路径不依赖调用者目录。"""
 
-import os
 from pathlib import Path
 
 import manifest
@@ -82,13 +81,9 @@ class TestBaselineRequirement:
 
 class TestRepoRootAnchor:
     def test_anchor_helper_chdirs_to_repo_root(self, work_dir, monkeypatch):
-        original = os.getcwd()
         monkeypatch.chdir(work_dir)
-        try:
-            utils.anchor_cwd_to_repo_root()
-            assert Path.cwd() == REPO
-        finally:
-            os.chdir(original)
+        utils.anchor_cwd_to_repo_root()
+        assert Path.cwd() == REPO
 
 
 class TestRepoSubdirProtection:

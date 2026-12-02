@@ -3,6 +3,7 @@ import ctypes.util
 import ipaddress
 import json
 import struct
+from functools import cache
 from pathlib import Path
 
 import gen_readme
@@ -115,7 +116,8 @@ def valid_mrs_bytes(behavior="domain"):
     raise ValueError(f"unsupported behavior: {behavior}")
 
 
-def compress_zstd(payload):
+@cache
+def _load_zstd_compressor():
     lib = ctypes.CDLL(ctypes.util.find_library("zstd") or "libzstd.so.1")
     lib.ZSTD_compressBound.argtypes = (ctypes.c_size_t,)
     lib.ZSTD_compressBound.restype = ctypes.c_size_t
@@ -127,6 +129,11 @@ def compress_zstd(payload):
         ctypes.c_int,
     )
     lib.ZSTD_compress.restype = ctypes.c_size_t
+    return lib
+
+
+def compress_zstd(payload):
+    lib = _load_zstd_compressor()
     target = ctypes.create_string_buffer(lib.ZSTD_compressBound(len(payload)))
     size = lib.ZSTD_compress(target, len(target), payload, len(payload), 1)
     assert size < len(target)

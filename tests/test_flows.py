@@ -155,7 +155,7 @@ class TestMainFlow:
         assert settings.read_bytes() == original
         assert not summary.exists()
 
-    @pytest.mark.parametrize("defect", ["hosts", "empty-payload", "mapped-boundary"])
+    @pytest.mark.parametrize("defect", ["hosts", "empty-payload", "mapped-boundary", "base64-mixed"])
     def test_rejected_ip_inputs_preserve_previous_generation(self, monkeypatch, work_dir, defect):
         sources = "[policy:direct]\n[type:ipcidr]\nhttps://raw.githubusercontent.com/o/keep/keep.txt\n"
         rulesets = self.setup_run(
@@ -170,6 +170,8 @@ class TestMainFlow:
         elif defect == "empty-payload":
             lines = [f"10.0.0.{i}/32" for i in range(1, 181)] + [f"bad-{i}" for i in range(20)]
             raw = ("\n".join(lines) + "\nIP-CIDR,\n").encode()
+        elif defect == "base64-mixed":
+            raw = base64.b64encode(b"192.0.2.0/24\nnot-a-cidr")
         else:
             raw = b"::fffe:0:0/95\n"
         self.setup_run(monkeypatch, work_dir, sources=sources, payloads={"keep.txt": raw})
@@ -231,8 +233,42 @@ class TestMainFlow:
         assert product.read_bytes() == before_product
         assert (rulesets / "products.manifest").read_bytes() == before_manifest
 
+    @pytest.mark.parametrize(
+        ("plain", "strip_padding", "expected_rules"),
+        [
+            (b"198.51.100.0/24\n", False, ["198.51.100.0/24"]),
+            (b"198.51.100.0/24\n2001:db8::/32", False, ["198.51.100.0/24", "2001:db8::/32"]),
+            (b"198.51.100.0/24\n2001:db8::/32", True, ["198.51.100.0/24", "2001:db8::/32"]),
+        ],
+        ids=["single", "multiline-padded", "multiline-stripped"],
+    )
+    def test_base64_ipcidr_updates_product_and_manifest(
+        self, monkeypatch, work_dir, plain, strip_padding, expected_rules,
+    ):
+        sources = "[policy:direct]\n[type:ipcidr]\nhttps://raw.githubusercontent.com/o/keep/keep.txt\n"
+        rulesets = self.setup_run(
+            monkeypatch, work_dir, sources=sources, payloads={"keep.txt": b"192.0.2.0/24\n"}
+        )
+        main.main()
+        manifest_path = rulesets / manifest.MANIFEST_NAME
+        before_manifest = manifest_path.read_bytes()
+        raw = base64.b64encode(plain)
+        if strip_padding:
+            raw = raw.rstrip(b"=")
+        self.setup_run(monkeypatch, work_dir, sources=sources, payloads={"keep.txt": raw})
+
+        main.main()
+
+        product = rulesets / "direct" / "ipcidr" / "o" / "keep.txt"
+        assert product.read_text(encoding="utf-8").splitlines() == [
+            "# Source: https://raw.githubusercontent.com/o/keep/keep.txt", *expected_rules,
+        ]
+        assert manifest_path.read_bytes() != before_manifest
+        assert manifest.verify_manifest(manifest.load_manifest(manifest_path), rulesets, "sync")
+
     def test_base64_shaped_domain_is_written_with_its_original_match(self, monkeypatch, work_dir):
-        raw = base64.b64encode(b"aaaaaaaaaa\nbbbbbbb")
+        plain = b"aaaaaaaaaa\nbbbbbbb"
+        raw = base64.b64encode(plain)
         sources = SOURCES.replace("https://raw.githubusercontent.com/o/drop/drop.txt\n", "")
         rulesets = self.setup_run(monkeypatch, work_dir, sources=sources, payloads={"keep.txt": raw})
 

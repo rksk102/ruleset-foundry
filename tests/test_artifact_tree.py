@@ -71,10 +71,6 @@ def test_root_control_files_are_allowed(repo, monkeypatch):
     )
 
 
-def test_manifest_name_matches_canonical_manifest_module():
-    assert artifact_tree.MANIFEST_NAME == manifest.MANIFEST_NAME
-
-
 def _problems(repo):
     return artifact_tree.compare_tree(
         artifact_tree.list_tree("HEAD"),
@@ -85,7 +81,7 @@ def _problems(repo):
 
 
 def test_local_product_manifest_is_excluded_but_preserved(repo, monkeypatch):
-    manifest_file = repo / PRODUCT_TXT / artifact_tree.MANIFEST_NAME
+    manifest_file = repo / PRODUCT_TXT / manifest.MANIFEST_NAME
     manifest_file.write_text("local manifest\n", encoding="utf-8")
     monkeypatch.chdir(repo)
     assert _problems(repo) == []

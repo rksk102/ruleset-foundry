@@ -836,7 +836,7 @@ def process_group(group, raw_by_index, err_by_index=None, write_root=None):
             errors["download"].append((task["url"], (err_by_index or {}).get(idx) or "下载失败"))
             continue
         try:
-            parsed = processor.parse_lines(processor.safe_decode(raw))
+            parsed = processor.parse_lines(processor.safe_decode(raw), rule_type=group["type"])
         except Exception as e:
             errors["parse"].append((task["url"], f"解析失败: {e}"))
             continue

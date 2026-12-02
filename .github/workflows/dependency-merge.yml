@@ -1,11 +1,18 @@
-name: "依赖合并 Bot"
+name: "ruleset-deps-merger"
 
 on:  # zizmor: ignore[dangerous-triggers] 仅执行 main 代码并通过 App API 合并，不检出或执行 PR 代码
   workflow_run:
     workflows: ["CI", "CodeQL"]
     types: [completed]
-  schedule:
-    - cron: "17 * * * *"
+    branches:
+      - 'dependabot/**/python-dependencies'
+      - 'dependabot/**/python-dependencies-[0-9a-f]+'
+      - 'dependabot/**/python-dependencies-major'
+      - 'dependabot/**/python-dependencies-major-[0-9a-f]+'
+      - 'dependabot/**/github-actions'
+      - 'dependabot/**/github-actions-[0-9a-f]+'
+      - 'dependabot/**/github-actions-major'
+      - 'dependabot/**/github-actions-major-[0-9a-f]+'
   workflow_dispatch:
     inputs:
       pr_number:
@@ -33,7 +40,9 @@ jobs:
     if: >-
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.event == 'pull_request' &&
-       github.event.workflow_run.conclusion == 'success')
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.actor.login == 'dependabot[bot]')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -45,7 +54,7 @@ jobs:
           persist-credentials: false
       - name: 安装 Python 环境
         uses: ./.github/actions/setup-python-env
-      - name: 生成依赖合并 App 安装令牌
+      - name: 生成 ruleset-deps-merger 安装令牌
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
         with:

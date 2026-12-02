@@ -25,6 +25,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+      # 固定扫描器会优先返回漏洞退出码 1，同时发生的插件错误仍可能写入 stderr。
+      - name: "Prepare scanner entrypoint"
+        run: |
+          mkdir -p work_dir
+          cat > work_dir/osv-scan-entrypoint.sh <<'BASH'
+          set -euo pipefail
+          stderr_file=$(mktemp work_dir/osv-stderr.XXXXXXXX)
+          trap 'rm -f "$stderr_file"' EXIT
+          status=0
+          osv-scanner "$@" 2>"$stderr_file" || status=$?
+          cat "$stderr_file" >&2
+          if [ "$status" -eq 0 ] || [ "$status" -eq 1 ]; then
+            test ! -s "$stderr_file"
+          else
+            exit "$status"
+          fi
+          BASH
       - name: "Run scanner"
         id: scan
         uses: docker://ghcr.io/google/osv-scanner-action@sha256:3fa25659351c9a5527b30d73b6f3c2ee0bcac106d6220948211d87379d08f243  # v2.7.1
@@ -32,14 +49,23 @@ jobs:
         env:
           GOTOOLCHAIN: auto
         with:
-          args: |-
-            --output=results.json
+          entrypoint: /bin/bash
+          args: >-
+            work_dir/osv-scan-entrypoint.sh
+            --output-file=results.json
             --format=json
+            --verbosity=error
             --lockfile=uv.lock
             --config=osv-scanner.toml
-      # 镜像入口可能把零包的退出码转为成功，reporter 也会把无法读取的输入当作空结果。
       - name: "Check that the scan completed"
+        env:
+          SCAN_OUTCOME: ${{ steps.scan.outcome }}
         run: |
+          set -euo pipefail
+          if [ "$SCAN_OUTCOME" != "success" ]; then
+            echo "::error::OSV-Scanner did not complete successfully. See the Run scanner step."
+            exit 1
+          fi
           python3 - <<'PY'
           import json
           from pathlib import Path
@@ -49,8 +75,9 @@ jobs:
 
           try:
               output = json.loads(Path("results.json").read_text(encoding="utf-8"), parse_constant=reject_constant)
-              if not isinstance(output, dict) or not isinstance(output.get("results"), list):
-                  raise ValueError("Expected a results array")
+              results = output.get("results") if isinstance(output, dict) else None
+              if not isinstance(results, list) or not all(isinstance(item, dict) for item in results):
+                  raise ValueError("Expected an array of result objects")
           except (OSError, ValueError, RecursionError):
               print("::error::OSV-Scanner did not produce valid results.json. See the Run scanner step.")
               raise SystemExit(1)

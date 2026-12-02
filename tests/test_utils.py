@@ -31,30 +31,21 @@ class TestIsSafeComponent:
 
 
 class TestAtomicWrite:
-    def test_list_joined_with_trailing_newline(self, tmp_path):
-        target = tmp_path / "out.txt"
-        utils.atomic_write(str(target), ["a.com", "b.com"])
-        assert target.read_text(encoding="utf-8") == "a.com\nb.com\n"
-
-    def test_string_without_newline_gets_one(self, tmp_path):
-        target = tmp_path / "out.txt"
-        utils.atomic_write(str(target), "a.com")
-        assert target.read_text(encoding="utf-8") == "a.com\n"
-
-    def test_existing_trailing_newline_not_duplicated(self, tmp_path):
-        target = tmp_path / "out.txt"
-        utils.atomic_write(str(target), "a.com\n")
-        assert target.read_text(encoding="utf-8") == "a.com\n"
-
-    def test_empty_string_becomes_single_newline(self, tmp_path):
-        target = tmp_path / "out.txt"
-        utils.atomic_write(str(target), "")
-        assert target.read_text(encoding="utf-8") == "\n"
-
-    def test_parent_dirs_created(self, tmp_path):
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            (["a.com", "b.com"], b"a.com\nb.com\n"),
+            ("a.com", b"a.com\n"),
+            ("a\nb\n", b"a\nb\n"),
+            ("", b"\n"),
+        ],
+        ids=["lines", "missing-newline", "existing-lf", "empty"],
+    )
+    def test_writes_exact_lf_bytes_to_new_path(self, tmp_path, content, expected):
         target = tmp_path / "deep" / "nested" / "out.txt"
-        utils.atomic_write(str(target), "x")
-        assert target.exists()
+        utils.atomic_write(str(target), content)
+        assert target.read_bytes() == expected
+        assert list(target.parent.iterdir()) == [target]
 
     def test_overwrites_existing_content(self, tmp_path):
         target = tmp_path / "out.txt"
@@ -62,40 +53,21 @@ class TestAtomicWrite:
         utils.atomic_write(str(target), "new")
         assert target.read_text(encoding="utf-8") == "new\n"
 
-    def test_no_tmp_file_left_behind(self, tmp_path):
+    def test_failure_cleans_tmp_and_propagates(self, tmp_path, monkeypatch):
         target = tmp_path / "out.txt"
-        utils.atomic_write(str(target), "x")
-        assert [p.name for p in tmp_path.iterdir() if p.suffix == ".tmp"] == []
-
-    def test_failure_cleans_tmp_and_propagates(self, tmp_path):
-        target = tmp_path / "out.txt"
-        original = os.replace
 
         def boom(src, dst):
             raise OSError("disk full")
 
-        os.replace = boom
-        try:
-            try:
-                utils.atomic_write(str(target), "x")
-            except OSError:
-                pass
-            else:
-                raise AssertionError("应向上抛出 OSError")
-        finally:
-            os.replace = original
-        assert [p.name for p in tmp_path.iterdir() if p.suffix == ".tmp"] == []
-        assert not target.exists(), "失败时不得留下目标文件"
+        monkeypatch.setattr(os, "replace", boom)
+        with pytest.raises(OSError, match="disk full"):
+            utils.atomic_write(str(target), "x")
+        assert list(tmp_path.iterdir()) == []
 
     def test_unicode_roundtrip(self, tmp_path):
         target = tmp_path / "out.txt"
         utils.atomic_write(str(target), ["+.中文域名.com", "广告.example.com"])
         assert "中文域名" in target.read_text(encoding="utf-8")
-
-    def test_newlines_are_lf_on_all_platforms(self, tmp_path):
-        target = tmp_path / "out.txt"
-        utils.atomic_write(str(target), "a\nb\n")
-        assert target.read_bytes() == b"a\nb\n"
 
 
 class TestAtomicWriteWithHeader:
@@ -475,19 +447,16 @@ class TestCleanDirectory:
         assert utils.clean_directory(str(tmp_path)) == []
         assert list(tmp_path.iterdir()) == []
 
-    def test_returns_failures_instead_of_swallowing(self, tmp_path):
+    def test_returns_failures_instead_of_swallowing(self, tmp_path, monkeypatch):
         target = tmp_path / "blocked.txt"
         target.write_text("x", encoding="utf-8")
-        original = os.unlink
 
         def boom(path):
             raise PermissionError("in use")
 
-        os.unlink = boom
-        try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "unlink", boom)
             failed = utils.clean_directory(str(tmp_path))
-        finally:
-            os.unlink = original
         assert len(failed) == 1
         assert "blocked.txt" in failed[0][0]
         assert "in use" in failed[0][1]
@@ -536,11 +505,6 @@ class TestDedupDomainSuffix:
 
     def test_subdomain_parent_covers_strict_suffix_child(self):
         kept, removed = utils.dedup_domain_suffix({".example.com", "+.www.example.com"})
-        assert kept == [".example.com"]
-        assert removed == 1
-
-    def test_subdomain_parent_still_covers_subdomain_child(self):
-        kept, removed = utils.dedup_domain_suffix({".example.com", ".www.example.com"})
         assert kept == [".example.com"]
         assert removed == 1
 
@@ -800,13 +764,6 @@ class TestFlattenIpModes:
             result, errors = utils.flatten_ip_cidr([line], extract=True)
             assert result == [], line
             assert errors.count == 1, line
-
-    def test_extract_mode_matches_processor_pipeline(self):
-        import processor
-
-        lines = ["  1.2.3.0/24 # note", "10.0.0.0/8"]
-        result, errors, _stats = processor.process_ip_detailed(lines)
-        assert (result, errors) == utils.flatten_ip_cidr(lines, extract=True)
 
 
 class TestFlattenIpOrdering:

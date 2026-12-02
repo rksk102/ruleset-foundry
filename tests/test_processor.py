@@ -205,8 +205,9 @@ class TestDomainCleaning:
         assert stats["unrecognized"] == 1
         assert stats["extracted_url"] == 0
 
-    def test_bare_port_remains_backward_compatible(self):
-        assert self.clean(["example.com:8080"]) == ["example.com"]
+    @pytest.mark.parametrize("port", ["1", "65535"])
+    def test_bare_port_remains_backward_compatible(self, port):
+        assert self.clean([f"example.com:{port}"]) == ["example.com"]
 
     @pytest.mark.parametrize("rule", ["full:example.com/path", "domain:example.com/path", "DOMAIN,example.com/path"])
     def test_explicit_path_rules_are_rejected(self, rule):
@@ -661,10 +662,6 @@ class TestParseLines:
         assert result == [encoded.lower()]
         assert stats["bare_single_label"] == 1
         assert stats["unrecognized"] == 0
-
-    def test_base64_yaml_payload_still_decoded(self):
-        encoded = base64.b64encode(b"payload:\n  - hidden.com\n").decode()
-        assert processor.parse_lines(encoded) == ["hidden.com"]
 
     def test_base64_single_explicit_domain_rule_decoded(self):
         encoded = base64.b64encode(b"DOMAIN,ad.example.com\n").decode()

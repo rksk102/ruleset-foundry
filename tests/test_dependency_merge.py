@@ -15,7 +15,7 @@ CONFIG_DATA = {
     "repository": REPO,
     "base_branch": "main",
     "allowed_authors": ["app/dependabot", "dependabot[bot]"],
-    "allowed_groups": ["python-dependencies"],
+    "allowed_groups": ["python-dependencies", "python-dependencies-major", "github-actions", "github-actions-major"],
     "required_checks": [
         "lint",
         "test",
@@ -108,12 +108,32 @@ def _flag(cmd, flag):
     return cmd[cmd.index(flag) + 1]
 
 
+def workflow_jobs(pr, run_id, attempt=1):
+    jobs = []
+    for entry in pr["statusCheckRollup"]:
+        details_url = entry.get("details_url", "")
+        if f"/actions/runs/{run_id}/job/" not in details_url:
+            continue
+        jobs.append({
+            "id": int(details_url.rsplit("/", 1)[1]),
+            "run_id": run_id,
+            "run_attempt": attempt,
+            "head_sha": pr["headRefOid"],
+            "name": entry["name"],
+            "status": (entry.get("status") or "").lower(),
+            "conclusion": (entry.get("conclusion") or "").lower() or None,
+        })
+    return jobs
+
+
 class FakeGh:
     """gh 命令边界替身；只实现本模块用到的调用，不访问网络。"""
 
-    def __init__(self, prs=(), comments=None, check_pages=None):
+    def __init__(self, prs=(), comments=None, check_pages=None, run_overrides=None, job_pages=None):
         self.prs = {int(pr["number"]): copy.deepcopy(pr) for pr in prs}
         self.check_pages = check_pages
+        self.run_overrides = run_overrides or {}
+        self.job_pages = {} if job_pages is None else job_pages
         self.comments = {int(number): list(bodies) for number, bodies in (comments or {}).items()}
         self.calls = []
         self.failures = []
@@ -158,17 +178,37 @@ class FakeGh:
             ]
             return json.dumps([{"total_count": len(checks), "check_runs": page} for page in rest_pages])
         if "/actions/runs/" in endpoint:
-            run_id = int(endpoint.rsplit("/", 1)[1])
+            run_path = endpoint.split("/actions/runs/", 1)[1].split("/")
+            run_id = int(run_path[0])
             pr = next(
                 (pr for pr in self.prs.values() if f"actions/runs/{run_id}/" in str(pr["statusCheckRollup"])),
                 None,
             )
+            if len(run_path) > 1:
+                assert run_path[1] == "attempts" and run_path[3:] == ["jobs"]
+                assert "--paginate" in cmd and "--slurp" in cmd
+                attempt = int(run_path[2])
+                if attempt in self.job_pages:
+                    return json.dumps(self.job_pages[attempt])
+                jobs = workflow_jobs(pr, run_id) if pr is not None and attempt == 1 else []
+                return json.dumps([{"total_count": len(jobs), "jobs": jobs}])
+            pull_requests = [] if pr is None else [{
+                "number": pr["number"],
+                "base": {"ref": pr["baseRefName"]},
+                "head": {"ref": pr["headRefName"], "sha": pr["headRefOid"]},
+            }]
             return json.dumps({
                 "id": run_id,
                 "head_sha": pr["headRefOid"] if pr is not None else SHA,
+                "head_branch": pr["headRefName"] if pr is not None else NESTED_BRANCH,
                 "path": ".github/workflows/ci.yml",
                 "name": "CI",
-                "html_url": f"https://github.com/{REPO}/actions/runs/{run_id}",
+                "event": "pull_request",
+                "status": "completed",
+                "conclusion": "success",
+                "run_attempt": 1,
+                "pull_requests": pull_requests,
+                **self.run_overrides,
             })
         raise AssertionError(f"未预期的 API 调用: {cmd}")
 
@@ -270,11 +310,17 @@ def test_real_merge_uses_plain_merge_and_exact_head_sha():
 
 
 def test_successful_merge_comment_contains_head_marker():
-    _decision, fake = run_pr(make_pr(), dry_run=False)
+    decision, fake = run_pr(make_pr(), dry_run=False)
 
     bodies = fake.comments[40]
     assert len(bodies) == 1
-    assert dm.COMMENT_MARKER.format(sha=SHA) in bodies[0]
+    body = bodies[0]
+    assert body.startswith("<!-- ruleset-deps-merger:head-sha=")
+    assert "### ruleset-deps-merger 已合并" in body
+    assert "`main` 的必需检查已通过" in body
+    assert "`python-dependencies`" in body
+    assert f"`{SHA[:12]}`" in body
+    assert decision.merged is True
 
 
 def test_existing_head_marker_comment_is_deduplicated():
@@ -370,28 +416,134 @@ def test_new_failure_cannot_be_hidden_by_old_success():
 def test_checks_are_read_from_all_paginated_pages():
     pr = make_pr()
     checks = pr["statusCheckRollup"]
-    fake = FakeGh([pr], check_pages=[[check("lint")], [entry for entry in checks if entry["name"] != "lint"]])
+    fake = FakeGh([pr], check_pages=[checks[:1], checks[1:]])
+    gh = dm.Gh(REPO, runner=fake)
 
-    decision, fake = run_pr(pr)
+    decision = dm.run_single(gh, CONFIG, pr_number=40, dry_run=True)
 
     assert decision.kind == dm.MERGE_KIND
     command = next(call for call in fake.calls if call[0] == "api" and "/check-runs" in call[1])
     assert "--paginate" in command and "--slurp" in command
 
 
+def test_completed_pull_request_run_can_merge_using_only_its_current_attempt():
+    pr = make_pr()
+    jobs = workflow_jobs(pr, 140, attempt=2)
+    fake = FakeGh(
+        [pr],
+        run_overrides={"run_attempt": 2},
+        job_pages={2: [
+            {"total_count": len(jobs), "jobs": jobs[:1]},
+            {"total_count": len(jobs), "jobs": jobs[1:]},
+        ]},
+    )
+    gh = dm.Gh(REPO, runner=fake)
+
+    decision = dm.run_single(gh, CONFIG, pr_number=40)
+
+    assert decision.merged is True
+    job_calls = [call for call in fake.calls if call[0] == "api" and call[1].endswith("/jobs")]
+    assert [call[1] for call in job_calls] == [f"repos/{REPO}/actions/runs/140/attempts/2/jobs"]
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"pull_requests": []},
+        {"pull_requests": [{"number": 41, "base": {"ref": "main"}, "head": {"ref": NESTED_BRANCH, "sha": SHA}}]},
+        {"pull_requests": [{"number": 40, "base": {"ref": "other"}, "head": {"ref": NESTED_BRANCH, "sha": SHA}}]},
+        {"pull_requests": [{"number": 40, "base": {"ref": "main"}, "head": {"ref": NESTED_BRANCH, "sha": OTHER_SHA}}]},
+        {"pull_requests": [
+            {"number": 40, "base": {"ref": "main"}, "head": {"ref": NESTED_BRANCH, "sha": SHA}},
+            {"number": 41, "base": {"ref": "main"}, "head": {"ref": NESTED_BRANCH, "sha": SHA}},
+        ]},
+        {"head_branch": "main"},
+        {"event": "push"},
+        {"run_attempt": True},
+        {"run_attempt": 0},
+        {"status": "in_progress"},
+        {"conclusion": "failure"},
+    ],
+    ids=[
+        "no-target", "wrong-pr", "wrong-base", "wrong-pr-head", "multiple-targets",
+        "wrong-head-branch", "push", "boolean-attempt", "zero-attempt",
+        "in-progress", "failed-run",
+    ],
+)
+def test_run_for_wrong_pr_or_without_completed_success_does_not_merge(override):
+    fake = FakeGh([make_pr()], run_overrides=override)
+    gh = dm.Gh(REPO, runner=fake)
+
+    decision = dm.run_single(gh, CONFIG, pr_number=40)
+
+    assert decision.kind == dm.WAIT_KIND
+    assert merge_calls(fake) == []
+    assert comment_calls(fake) == []
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"run_id": 139},
+        {"run_attempt": 1},
+        {"id": 9999},
+        {"head_sha": OTHER_SHA},
+        {"status": "in_progress"},
+        {"conclusion": "failure"},
+        {"name": "unrelated"},
+    ],
+    ids=["other-run", "old-attempt", "unmatched-id", "other-head", "running-job", "failed-job", "missing-job"],
+)
+def test_successful_check_cannot_replace_matching_successful_attempt_job(override):
+    pr = make_pr()
+    jobs = workflow_jobs(pr, 140, attempt=2)
+    jobs[0].update(override)
+    fake = FakeGh(
+        [pr], run_overrides={"run_attempt": 2},
+        job_pages={2: [{"total_count": len(jobs), "jobs": jobs}]},
+    )
+    gh = dm.Gh(REPO, runner=fake)
+
+    decision = dm.run_single(gh, CONFIG, pr_number=40)
+
+    assert decision.kind == dm.WAIT_KIND
+    assert merge_calls(fake) == []
+    assert comment_calls(fake) == []
+
+
+def test_incomplete_jobs_pagination_stops_merge_even_when_first_page_has_all_required_jobs():
+    pr = make_pr()
+    jobs = workflow_jobs(pr, 140)
+    total_count = len(jobs) + 1
+    fake = FakeGh([pr], job_pages={1: [
+        {"total_count": total_count, "jobs": jobs},
+        {"total_count": total_count, "jobs": []},
+    ]})
+    gh = dm.Gh(REPO, runner=fake)
+
+    with pytest.raises(dm.GhError, match="jobs API"):
+        dm.run_single(gh, CONFIG, pr_number=40)
+
+    assert merge_calls(fake) == []
+
+
+@pytest.mark.parametrize("suffix", ["/runs/140", "/attempts/1/jobs"], ids=["run-api", "jobs-pagination"])
+def test_workflow_query_failure_stops_merge(suffix):
+    fake = FakeGh([make_pr()])
+    fake.fail_when(lambda cmd: cmd[0] == "api" and cmd[1].endswith(suffix))
+    gh = dm.Gh(REPO, runner=fake)
+
+    with pytest.raises(dm.GhError, match="注入的 gh 失败"):
+        dm.run_single(gh, CONFIG, pr_number=40)
+
+    assert merge_calls(fake) == []
+
+
 def test_unexpected_workflow_cannot_satisfy_required_checks():
     pr = make_pr()
-    fake = FakeGh([pr])
+    fake = FakeGh([pr], run_overrides={"path": ".github/workflows/other.yml", "name": "Other"})
     gh = dm.Gh(REPO, runner=fake)
-    original_api = fake._api
-    run_id = 140
 
-    def wrong_workflow(cmd):
-        if "/actions/runs/" in cmd[1]:
-            return json.dumps({"id": run_id, "head_sha": SHA, "path": ".github/workflows/other.yml", "name": "Other"})
-        return original_api(cmd)
-
-    fake._api = wrong_workflow
     decision = dm.run_single(gh, CONFIG, pr_number=pr["number"], dry_run=True)
 
     assert decision.kind == dm.WAIT_KIND
@@ -533,12 +685,6 @@ def test_ignored_ai_checks_and_unconfigured_checks_do_not_participate():
         ({"headRepository": None}, dm.BLOCK_KIND, "fork"),
         ({"autoMergeRequest": {"enabledBy": {"login": "dependabot[bot]"}}}, dm.BLOCK_KIND, "auto-merge"),
         ({"reviewDecision": "CHANGES_REQUESTED"}, dm.BLOCK_KIND, "CHANGES_REQUESTED"),
-        ({"headRefName": MAJOR_BRANCH}, dm.BLOCK_KIND, "major"),
-        (
-            {"headRefName": "dependabot/github_actions/project/github-actions-1234abcd"},
-            dm.BLOCK_KIND,
-            "github-actions",
-        ),
         ({"headRefName": "dependabot/uv/requests/unknown-group"}, dm.BLOCK_KIND, "unknown-group"),
         ({"headRefName": "dependabot/uv/requests/security"}, dm.BLOCK_KIND, "security"),
         ({"mergeable": "UNKNOWN"}, dm.WAIT_KIND, "UNKNOWN"),
@@ -555,8 +701,6 @@ def test_ignored_ai_checks_and_unconfigured_checks_do_not_participate():
         "deleted-fork",
         "native-auto-merge",
         "changes-requested",
-        "major",
-        "actions-group",
         "ungrouped",
         "security",
         "unknown-mergeable",
@@ -587,21 +731,27 @@ def test_expected_head_mismatch_blocks():
         "dependabot/uv/python-dependencies",
         "dependabot/uv/requirements/dev/python-dependencies-1a2b3c4d",
         "dependabot/uv/project/python-dependencies-1234abcd",
+        MAJOR_BRANCH,
+        "dependabot/github_actions/project/github-actions-major-1234abcd",
+        "dependabot/github_actions/dot-github/actions/setup-python-env/github-actions-7313d4f700",
     ],
-    ids=["two-segments", "nested-suffix", "nested-default"],
+    ids=[
+        "two-segments", "nested-suffix", "nested-default",
+        "major", "actions-major", "actions-nested-path",
+    ],
 )
-def test_nested_dependabot_branches_are_allowed(branch):
+def test_configured_dependabot_branches_are_allowed(branch):
     decision, _fake = run_pr(make_pr(headRefName=branch))
 
     assert decision.kind == dm.MERGE_KIND
 
 
-def test_trailing_major_suffix_is_rejected_even_for_allowed_group():
-    branch = "dependabot/uv/requirements/dev/python-dependencies-major"
+def test_unconfigured_dependabot_group_is_rejected():
+    branch = "dependabot/uv/requirements/dev/unconfigured-group"
     decision, _fake = run_pr(make_pr(headRefName=branch))
 
     assert decision.kind == dm.BLOCK_KIND
-    assert "major" in decision.reason
+    assert "不属于允许分组" in decision.reason
 
 
 def test_already_merged_pr_is_idempotent_success():
@@ -626,8 +776,29 @@ def test_already_merged_pr_skips_checks_even_when_api_fails():
     assert merge_calls(fake) == [] and comment_calls(fake) == []
 
 
+@pytest.mark.parametrize(
+    ("overrides", "expected_sha", "reason"),
+    [
+        ({"author": {"login": "someone"}}, None, "不在允许列表"),
+        ({"headRefName": "dependabot/uv/project/unconfigured-update"}, None, "不属于允许分组"),
+        ({}, OTHER_SHA, "head SHA 已变化"),
+    ],
+    ids=["unapproved-author", "unconfigured-group", "stale-event"],
+)
+def test_ineligible_pr_is_rejected_before_loading_ci(overrides, expected_sha, reason):
+    fake = FakeGh([make_pr(**overrides)])
+    fake.fail_when(lambda command: command[0] == "api")
+    gh = dm.Gh(REPO, runner=fake)
+
+    decision = dm.run_single(gh, CONFIG, pr_number=40, head_sha=expected_sha)
+
+    assert decision.kind == dm.BLOCK_KIND
+    assert reason in decision.reason
+    assert all(command[:2] == ["pr", "view"] for command in fake.calls)
+
+
 def test_reconcile_isolates_non_gh_error_per_pr(monkeypatch):
-    fake = FakeGh([make_pr(40), make_pr(41), make_pr(42)])
+    fake = FakeGh([make_pr(40), make_pr(41, headRefOid=OTHER_SHA), make_pr(42, headRefOid="c" * 40)])
     gh = dm.Gh(REPO, runner=fake)
     original = dm.process_pr
 
@@ -651,6 +822,17 @@ def test_head_branch_lookup_requires_unique_open_pr():
         dm.run_single(gh, CONFIG, head_branch=NESTED_BRANCH, head_sha=SHA, dry_run=True)
 
 
+def test_completed_event_for_closed_pr_exits_without_loading_ci():
+    fake = FakeGh([make_pr(state="MERGED")])
+    gh = dm.Gh(REPO, runner=fake)
+
+    decision = dm.run_single(gh, CONFIG, head_branch=NESTED_BRANCH, head_sha=SHA)
+
+    assert decision.kind == dm.BLOCK_KIND
+    assert "没有开放 PR" in decision.reason
+    assert [command[:2] for command in fake.calls] == [["pr", "list"]]
+
+
 def test_head_branch_lookup_finds_single_pr():
     decision, fake = run_pr(make_pr(), use_branch=True, expected_sha=SHA)
 
@@ -672,7 +854,11 @@ def test_reconcile_uses_each_pr_current_head_sha():
 
 
 def test_reconcile_continues_after_one_pr_error():
-    fake = FakeGh([make_pr(40), make_pr(41, author={"login": "mallory"}), make_pr(42)])
+    fake = FakeGh([
+        make_pr(40),
+        make_pr(41, author={"login": "mallory"}, headRefOid=OTHER_SHA),
+        make_pr(42, headRefOid="c" * 40),
+    ])
     fake.fail_when(lambda cmd: cmd[:2] == ["pr", "merge"] and cmd[2] == "42")
     gh = dm.Gh(REPO, runner=fake)
 
@@ -822,7 +1008,7 @@ def test_main_merge_error_exits_nonzero(work_dir):
 
 
 def test_main_reconcile_error_continues_and_exits_nonzero(work_dir):
-    fake = FakeGh([make_pr(40), make_pr(41)])
+    fake = FakeGh([make_pr(40), make_pr(41, headRefOid=OTHER_SHA)])
     fake.fail_when(lambda cmd: cmd[:2] == ["pr", "merge"] and cmd[2] == "41")
 
     code = dm.main(
