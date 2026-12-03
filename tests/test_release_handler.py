@@ -403,6 +403,27 @@ class TestReleaseReusable:
 
 
 class TestNeedsPublishMode:
+    def test_new_release_plan_hashes_products_once_and_looks_up_the_content_tag(
+        self, release_planning_api, monkeypatch, capsys,
+    ):
+        product_hashes = release_handler.local_product_hashes
+        reads = []
+
+        def record_product_hashes():
+            hashes = product_hashes()
+            reads.append(hashes)
+            return hashes
+
+        monkeypatch.setattr(release_handler, "local_product_hashes", record_product_hashes)
+        monkeypatch.setattr(sys, "argv", ["release_handler.py", "--needs-publish"])
+
+        release_handler.main()
+
+        assert capsys.readouterr().out.strip() == "true"
+        assert any(release_planning_api.tag in " ".join(call) for call in release_planning_api.calls)
+        assert release_planning_api.release is None
+        assert len(reads) == 1
+
     def test_prints_false_when_unchanged_and_release_complete(self, release_planning_api, monkeypatch, capsys):
         release_planning_api.publish_existing()
         capsys.readouterr()

@@ -478,8 +478,10 @@ def release_content_digest():
     return hashlib.sha256(f"ruleset-foundry release v1\0{entries}".encode()).hexdigest()
 
 
-def current_release_tag():
-    return f"rules-{release_content_digest()[:12]}"
+def current_release_tag(digest=None):
+    if digest is None:
+        digest = release_content_digest()
+    return f"rules-{digest[:12]}"
 
 
 def latest_rules_release_tag():
@@ -1564,7 +1566,7 @@ def main():
         if c1 != c2 or not c1:
             raise ReleaseError(f"产物数量不一致或为空: .txt={c1} 与 .mrs={c2}")
         digest = release_content_digest()
-        release_tag = current_release_tag()
+        release_tag = current_release_tag(digest)
         plan = prepare_release_plan(release_tag, digest)
         force = os.getenv("FORCE_RELEASE", "").lower() in ("1", "true", "yes")
         publish, why = should_publish(combined_hash, load_last_hash(), CHANGE_DETECTION, force=force)
