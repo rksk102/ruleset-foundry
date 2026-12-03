@@ -789,8 +789,13 @@ def test_ci_fetch_range_unrelated_histories(work_dir, forced):
 @pytest.mark.parametrize("job_name", ["build", "publish"])
 @pytest.mark.parametrize(
     ("log_dir", "log_output"),
-    [("diagnostics/[runs]", "diagnostics/[[]runs]"), ("diagnostics/run\nother", None)],
-    ids=["literal-glob-characters", "multiline-path"],
+    [
+        ("diagnostics/[runs]", "diagnostics/[[]runs]"),
+        ("!logs", "!logs"),
+        (".diagnostics", ".diagnostics"),
+        ("diagnostics/run\nother", None),
+    ],
+    ids=["literal-glob-characters", "leading-exclamation", "hidden-directory", "multiline-path"],
 )
 def test_pipeline_resolves_configured_product_and_log_paths(work_dir, job_name, log_dir, log_output):
     config = {"paths": {
@@ -812,7 +817,9 @@ def test_pipeline_resolves_configured_product_and_log_paths(work_dir, job_name, 
         expected["logs"] = log_output
     assert outputs == expected
     upload = _step(job, "上传运行日志")
-    assert upload["with"]["path"] == "${{ steps.product-paths.outputs.logs }}/run-*.log"
+    if log_dir.startswith("."):
+        assert upload["with"].get("include-hidden-files") is True
+    assert upload["with"]["path"] == "./${{ steps.product-paths.outputs.logs }}/run-*.log"
     assert "steps.product-paths.outputs.logs != ''" in upload["if"]
 
 
