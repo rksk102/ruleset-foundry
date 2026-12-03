@@ -87,8 +87,12 @@ jobs:
         run: |
           set -euo pipefail
           python - <<'PY' >> "$GITHUB_OUTPUT"
-          from kernel_pin import read_metadata
-          print("tag=" + read_metadata()["pinned_version"])
+          from config_loader import get
+
+          tag = get("mihomo", "pinned_version", default="")
+          if not tag:
+              raise SystemExit("缺少当前内核 tag")
+          print("tag=" + tag)
           PY
       - name: 在干净检出中重建配置
         env:
@@ -157,8 +161,8 @@ jobs:
               latest = fetch_release(None)
               if latest.get("tag_name") != candidate:
                   raise ValueError(f"候选 {candidate} 不是实时 latest {latest.get('tag_name')!r}")
-              candidate_published = published_at(fetch_release(candidate))
-              current_published = published_at(fetch_release(current))
+              candidate_published = published_at(latest)
+              current_published = candidate_published if current == candidate else published_at(fetch_release(current))
               if candidate_published < current_published:
                   raise ValueError(
                       f"内核版本倒退: {candidate}（{candidate_published.isoformat()}）"

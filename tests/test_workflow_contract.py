@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import re
@@ -1111,10 +1112,6 @@ def test_kernel_bump_amd64_validation_rechecks_live_latest():
     assert names.index("记录当前钉扎版本") < names.index("在干净检出中重建配置")
     assert names.index("在干净检出中重建配置") < names.index("独立复核实时 latest 与版本单调性")
 
-    current = steps[names.index("记录当前钉扎版本")]
-    assert "read_metadata" in current["run"]
-    assert 'print("tag=" + read_metadata()["pinned_version"])' in current["run"]
-
     recheck = steps[names.index("独立复核实时 latest 与版本单调性")]
     assert recheck["env"]["CANDIDATE_TAG"] == "${{ needs.prepare.outputs.tag }}"
     assert recheck["env"]["CURRENT_TAG"] == "${{ steps.current.outputs.tag }}"
@@ -1126,6 +1123,44 @@ def test_kernel_bump_amd64_validation_rechecks_live_latest():
     assert "if candidate_published < current_published:" in script
     assert "::error::" in script
     assert "sys.exit(1)" in script
+
+
+@pytest.mark.parametrize("missing", ["kernel_sha256", "kernel_sha256_arm64"])
+def test_amd64_records_previous_tag_when_one_old_hash_needs_backfill(work_dir, missing):
+    metadata = {"pinned_version": "v1.0.0", "kernel_sha256": "a" * 64, "kernel_sha256_arm64": "b" * 64}
+    metadata[missing] = ""
+    (work_dir / "config.yaml").write_text(yaml.safe_dump({"mihomo": metadata}), encoding="utf-8")
+    current = _step(load_workflow("kernel-bump.yml")["jobs"]["validate_amd64"], "记录当前钉扎版本")
+
+    result = _run_python_body(_heredoc_body(current["run"]), cwd=work_dir)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines() == ["tag=v1.0.0"]
+
+
+@pytest.mark.parametrize("current", ["v1.0.0", "v2.0.0"])
+def test_amd64_uses_latest_response_for_candidate_publication_time(work_dir, monkeypatch, current):
+    metadata = {"pinned_version": "v2.0.0", "kernel_sha256": "a" * 64, "kernel_sha256_arm64": "b" * 64}
+    (work_dir / "config.yaml").write_text(yaml.safe_dump({"mihomo": metadata}), encoding="utf-8")
+    requests = []
+
+    def fetch_release(request, timeout):
+        endpoint = request.full_url.rsplit("/", 1)[-1]
+        requests.append(endpoint)
+        release = {"tag_name": "v2.0.0", "published_at": "2026-11-02T00:00:00Z"}
+        if endpoint == "v1.0.0":
+            release = {"tag_name": endpoint, "published_at": "2026-11-01T00:00:00Z"}
+        return io.BytesIO(json.dumps(release).encode())
+
+    monkeypatch.chdir(work_dir)
+    monkeypatch.setenv("CURRENT_TAG", current)
+    monkeypatch.setenv("CANDIDATE_TAG", "v2.0.0")
+    monkeypatch.setattr("urllib.request.urlopen", fetch_release)
+    step = _step(load_workflow("kernel-bump.yml")["jobs"]["validate_amd64"], "独立复核实时 latest 与版本单调性")
+
+    exec(compile(_heredoc_body(step["run"]), ".github/workflows/kernel-bump.yml", "exec"), {})
+
+    assert requests == (["latest", current] if current == "v1.0.0" else ["latest"])
 
 
 def test_kernel_bump_commit_requires_both_architecture_validations():
