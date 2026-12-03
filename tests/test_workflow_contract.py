@@ -127,6 +127,44 @@ def test_notify_requires_release_success():
     assert notify["env"]["R_RELEASE"] == "${{ needs.publish.outputs.release_outcome }}"
 
 
+@pytest.mark.parametrize(
+    ("workflow_name", "states", "expected_calls"),
+    [
+        ("pipeline.yml", {"R_RELEASE": "success"}, ["issue list", "issue close"]),
+        ("pipeline.yml", {"R_RELEASE": "skipped"}, ["issue list"]),
+        ("pipeline.yml", {"R_BUILD": "failure"},
+         ["issue list", "api repos/owner/repo/actions/runs/1/jobs", "issue comment"]),
+        ("kernel-bump.yml", {"CHANGED": "false"}, ["issue list", "issue close"]),
+        ("kernel-bump.yml", {"CHANGED": "true", "R_VALIDATE_AMD64": "failure"},
+         ["issue list", "api repos/owner/repo/actions/runs/1/jobs", "issue comment"]),
+    ],
+    ids=["release-recovery", "skip-release", "build-failure", "kernel-no-change", "amd64-failure"],
+)
+def test_notification_requests_failed_steps_only_when_reporting_failure(
+    work_dir, workflow_name, states, expected_calls,
+):
+    step = load_workflow(workflow_name)["jobs"]["notify-on-failure"]["steps"][0]
+    gh = work_dir / "gh"
+    gh.write_text(
+        '#!/usr/bin/env bash\n'
+        'printf "%s %s\\n" "$1" "$2" >> gh-calls.txt\n'
+        'if [[ "$1 $2" == "issue list" ]]; then printf "42\\n"; fi\n',
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    env = {name: "success" for name in step["env"] if name.startswith("R_")}
+    result = subprocess.run(
+        ["bash", "-c", step["run"]], cwd=work_dir, capture_output=True, text=True,
+        env={
+            **os.environ, **env, **states, "PATH": f"{work_dir}{os.pathsep}{os.environ['PATH']}",
+            "GH_REPO": "owner/repo", "RUN_ID": "1", "RUN_URL": "https://example.test/run/1",
+            "EVENT_NAME": "schedule", "SHA": "a" * 40,
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (work_dir / "gh-calls.txt").read_text(encoding="utf-8").splitlines() == expected_calls
+
+
 def test_write_jobs_gate_on_default_branch():
     workflow = load_workflow("pipeline.yml")
     assert workflow["jobs"]["publish"]["if"] == DEFAULT_BRANCH_GATE
@@ -748,20 +786,34 @@ def test_ci_fetch_range_unrelated_histories(work_dir, forced):
     assert "1048577" in result.stdout
 
 
-def test_pipeline_product_paths_derive_rulesets_from_config():
-    workflow = load_workflow("pipeline.yml")
-    config = yaml.safe_load((REPO / "config.yaml").read_text(encoding="utf-8"))
-    expected = [
-        f"rulesets={config['paths']['rulesets_dir']}",
-        f"txt={config['paths']['merged_output_dir']}",
-        f"mrs={config['paths']['mrs_output_dir']}",
-    ]
-    for job_name in ("build", "publish"):
-        step = next(s for s in workflow["jobs"][job_name]["steps"] if s.get("id") == "product-paths")
-        assert 'get("paths", "rulesets_dir"' in step["run"]
-        result = _run_python_body(_heredoc_body(step["run"]))
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.split() == expected
+@pytest.mark.parametrize("job_name", ["build", "publish"])
+@pytest.mark.parametrize(
+    ("log_dir", "log_output"),
+    [("diagnostics/[runs]", "diagnostics/[[]runs]"), ("diagnostics/run\nother", None)],
+    ids=["literal-glob-characters", "multiline-path"],
+)
+def test_pipeline_resolves_configured_product_and_log_paths(work_dir, job_name, log_dir, log_output):
+    config = {"paths": {
+        "rulesets_dir": "products/base",
+        "merged_output_dir": "products/text",
+        "mrs_output_dir": "products/mrs",
+        "log_dir": log_dir,
+    }}
+    (work_dir / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    job = load_workflow("pipeline.yml")["jobs"][job_name]
+    paths = _step(job, "解析产物目录")
+
+    result = _run_python_body(_heredoc_body(paths["run"]), cwd=work_dir)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    outputs = dict(line.split("=", 1) for line in result.stdout.splitlines())
+    expected = {"rulesets": "products/base", "txt": "products/text", "mrs": "products/mrs"}
+    if log_output is not None:
+        expected["logs"] = log_output
+    assert outputs == expected
+    upload = _step(job, "上传运行日志")
+    assert upload["with"]["path"] == "${{ steps.product-paths.outputs.logs }}/run-*.log"
+    assert "steps.product-paths.outputs.logs != ''" in upload["if"]
 
 
 def test_rulesets_artifact_upload_and_download_use_configured_path():
