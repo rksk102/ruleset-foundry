@@ -207,16 +207,43 @@ def test_reporter_preserves_workspace_paths_and_vulnerability_gate():
     assert all(not line.startswith(("--output=/", "--new=/")) for line in args_lines(reporter))
 
 
+@pytest.mark.parametrize(
+    ("outcome", "report", "expected_code"),
+    [("success", True, 0), ("failure", True, 0), ("failure", False, 0), ("success", False, 1)],
+)
+def test_sarif_gate_preserves_vulnerability_reports_and_rejects_missing_success_output(
+    work_dir, outcome, report, expected_code,
+):
+    check = scan_step("Check SARIF report")
+    output = work_dir / "github-output.txt"
+    if report:
+        (work_dir / "results.sarif").write_text('{"version":"2.1.0","runs":[]}', encoding="utf-8")
+
+    result = subprocess.run(
+        ["bash", "-c", check["run"]], cwd=work_dir, capture_output=True, text=True,
+        env={**os.environ, "REPORTER_OUTCOME": outcome, "GITHUB_OUTPUT": str(output)},
+    )
+
+    assert result.returncode == expected_code, result.stdout + result.stderr
+    if report:
+        assert output.read_text(encoding="utf-8") == "ready=true\n"
+    else:
+        assert not output.exists()
+    if expected_code:
+        assert "::error::" in result.stdout
+
+
 def test_sarif_upload_and_artifact_failure_semantics_are_preserved():
     artifact = scan_step("Upload artifact")
     assert artifact["id"] == "upload_artifact"
-    assert artifact["if"] == "${{ !cancelled() }}"
+    gate = "${{ !cancelled() && steps.sarif.outputs.ready == 'true' }}"
+    assert artifact["if"] == gate
     assert artifact["with"]["name"] == "OSV Scanner SARIF file"
     assert artifact["with"]["path"] == "results.sarif"
     assert artifact["with"]["retention-days"] == 5
 
     upload = scan_step("Upload to code-scanning")
-    assert upload["if"] == "${{ !cancelled() }}"
+    assert upload["if"] == gate
     assert upload["with"]["sarif_file"] == "results.sarif"
 
     troubleshooter = scan_step("Error troubleshooter")
