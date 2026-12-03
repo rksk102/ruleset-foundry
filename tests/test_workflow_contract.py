@@ -428,7 +428,7 @@ def test_dependency_merge_has_single_writer_and_main_only_execution():
     workflow = load_workflow("dependency-merge.yml")
     events = workflow[True]
     assert set(events) == {"workflow_run", "workflow_dispatch"}
-    assert events["workflow_run"]["workflows"] == ["CI", "CodeQL"]
+    assert events["workflow_run"]["workflows"] == ["CI"]
     assert events["workflow_dispatch"]["inputs"]["dry_run"]["default"] is True
     assert workflow["concurrency"] == {"group": "dependency-merge", "cancel-in-progress": False}
 
