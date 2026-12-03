@@ -23,6 +23,8 @@ jobs:
           persist-credentials: false
       - name: 安装 Python 环境
         uses: ./.github/actions/setup-python-env
+        with:
+          runtime-only: 'true'
       - name: 检查生成产物是否被跟踪
         env:
           PYTHONPATH: ${{ github.workspace }}/scripts
@@ -214,6 +216,8 @@ jobs:
           persist-credentials: false
       - name: 安装 Python 环境
         uses: ./.github/actions/setup-python-env
+        with:
+          runtime-only: 'true'
       - name: 计算内核缓存键
         id: kernel-key
         env:

@@ -267,6 +267,28 @@ def test_setup_python_env_pins_exact_patch_version():
     assert setup["with"]["python-version"] == "3.14.10"
 
 
+@pytest.mark.parametrize("runtime_only", [False, True])
+def test_setup_python_env_installs_locked_dependencies_for_each_mode(work_dir, runtime_only):
+    action_path = REPO / ".github" / "actions" / "setup-python-env" / "action.yml"
+    action = yaml.safe_load(action_path.read_text(encoding="utf-8"))
+    install = next(step for step in action["runs"]["steps"] if step["name"] == "Install dependencies")
+    uv = work_dir / "uv"
+    uv.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+    uv.chmod(0o755)
+    mode = "true" if runtime_only else action.get("inputs", {}).get("runtime-only", {}).get("default", "false")
+    result = subprocess.run(
+        ["bash", "-c", install["run"]], cwd=work_dir, capture_output=True, text=True,
+        env={
+            **os.environ,
+            "PATH": f"{work_dir}{os.pathsep}{os.environ['PATH']}",
+            "RUNTIME_ONLY": mode,
+        },
+    )
+    expected = ["sync", "--locked", "--no-dev"] if runtime_only else ["sync", "--locked"]
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == expected
+
+
 def _step(job, name):
     return next(step for step in job["steps"] if step.get("name") == name)
 
@@ -480,6 +502,7 @@ def test_dependency_merge_manual_reconcile_passes_arguments(work_dir):
         dry_run="true",
     )
     assert result.returncode == 0, result.stderr
+    assert log.startswith("run --no-sync python ")
     assert "--reconcile" in log
     assert "--dry-run true" in log
     assert "--head-sha" not in log

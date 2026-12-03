@@ -34,6 +34,8 @@ jobs:
       - name: 安装 Python 环境
         # 暂不使用 $/ 自仓库语法：CI 钉扎的 actionlint 1.7.12 尚不支持
         uses: ./.github/actions/setup-python-env
+        with:
+          runtime-only: 'true'
       - name: 解析产物目录
         id: product-paths
         env:
@@ -161,6 +163,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1 # zizmor: ignore[artipacked] 需要凭据推送 README/state
       - name: 安装 Python 环境
         uses: ./.github/actions/setup-python-env
+        with:
+          runtime-only: 'true'
       - name: 解析产物目录
         id: product-paths
         env:
