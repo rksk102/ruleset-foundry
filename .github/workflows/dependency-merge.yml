@@ -2,7 +2,7 @@ name: "ruleset-deps-merger"
 
 on:  # zizmor: ignore[dangerous-triggers] 仅执行 main 代码并通过 App API 合并，不检出或执行 PR 代码
   workflow_run:
-    workflows: ["CI", "CodeQL"]
+    workflows: ["CI"]
     types: [completed]
     branches:
       - 'dependabot/**/python-dependencies'
@@ -54,6 +54,8 @@ jobs:
           persist-credentials: false
       - name: 安装 Python 环境
         uses: ./.github/actions/setup-python-env
+        with:
+          runtime-only: 'true'
       - name: 生成 ruleset-deps-merger 安装令牌
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
@@ -73,7 +75,7 @@ jobs:
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha || inputs.head_sha }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
-          RECONCILE: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.pr_number == '') }}
+          RECONCILE: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number == '' }}
         run: |
           set -euo pipefail
           if [ "$RECONCILE" = "true" ]; then
@@ -81,7 +83,7 @@ jobs:
               echo "::error::提供 head_sha 时必须指定 pr_number"
               exit 1
             fi
-            uv run python scripts/dependency_merge.py \
+            uv run --no-sync python scripts/dependency_merge.py \
               --config .github/dependency-merge.yml \
               --reconcile \
               --dry-run "$DRY_RUN"
@@ -105,5 +107,5 @@ jobs:
               echo "::error::workflow_run 未提供 PR 编号或 head 分支"
               exit 1
             fi
-            uv run python scripts/dependency_merge.py "${args[@]}"
+            uv run --no-sync python scripts/dependency_merge.py "${args[@]}"
           fi

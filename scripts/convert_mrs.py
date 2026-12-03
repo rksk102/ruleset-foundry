@@ -601,12 +601,11 @@ def bump_config():
         candidate = KERNEL_CACHE_DIR / f"mihomo-{arch}"
         _download_kernel(asset["url"], expected_digest=asset["digest"], output_path=candidate)
         try:
-            verify_kernel_file(candidate, "", require_sha=False, expected_arch=arch)
+            hashes[arch] = verify_kernel_file(candidate, "", require_sha=False, expected_arch=arch)
         except ValueError as e:
             error(f"  {arch} 内核结构校验失败: {e}")
             sys.exit(1)
         candidates[arch] = candidate
-        hashes[arch] = file_sha256(candidate)
 
     # 同 tag 仍重算双架构哈希：完全匹配才 no-op，空值可补全，非空漂移必须人工确认。
     pinned_hashes = {

@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import re
@@ -124,6 +125,44 @@ def test_notify_requires_release_success():
     assert workflow["jobs"]["publish"]["outputs"]["release_outcome"] == "${{ steps.release.outcome }}"
     notify = workflow["jobs"]["notify-on-failure"]["steps"][0]
     assert notify["env"]["R_RELEASE"] == "${{ needs.publish.outputs.release_outcome }}"
+
+
+@pytest.mark.parametrize(
+    ("workflow_name", "states", "expected_calls"),
+    [
+        ("pipeline.yml", {"R_RELEASE": "success"}, ["issue list", "issue close"]),
+        ("pipeline.yml", {"R_RELEASE": "skipped"}, ["issue list"]),
+        ("pipeline.yml", {"R_BUILD": "failure"},
+         ["issue list", "api repos/owner/repo/actions/runs/1/jobs", "issue comment"]),
+        ("kernel-bump.yml", {"CHANGED": "false"}, ["issue list", "issue close"]),
+        ("kernel-bump.yml", {"CHANGED": "true", "R_VALIDATE_AMD64": "failure"},
+         ["issue list", "api repos/owner/repo/actions/runs/1/jobs", "issue comment"]),
+    ],
+    ids=["release-recovery", "skip-release", "build-failure", "kernel-no-change", "amd64-failure"],
+)
+def test_notification_requests_failed_steps_only_when_reporting_failure(
+    work_dir, workflow_name, states, expected_calls,
+):
+    step = load_workflow(workflow_name)["jobs"]["notify-on-failure"]["steps"][0]
+    gh = work_dir / "gh"
+    gh.write_text(
+        '#!/usr/bin/env bash\n'
+        'printf "%s %s\\n" "$1" "$2" >> gh-calls.txt\n'
+        'if [[ "$1 $2" == "issue list" ]]; then printf "42\\n"; fi\n',
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    env = {name: "success" for name in step["env"] if name.startswith("R_")}
+    result = subprocess.run(
+        ["bash", "-c", step["run"]], cwd=work_dir, capture_output=True, text=True,
+        env={
+            **os.environ, **env, **states, "PATH": f"{work_dir}{os.pathsep}{os.environ['PATH']}",
+            "GH_REPO": "owner/repo", "RUN_ID": "1", "RUN_URL": "https://example.test/run/1",
+            "EVENT_NAME": "schedule", "SHA": "a" * 40,
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (work_dir / "gh-calls.txt").read_text(encoding="utf-8").splitlines() == expected_calls
 
 
 def test_write_jobs_gate_on_default_branch():
@@ -266,6 +305,28 @@ def test_setup_python_env_pins_exact_patch_version():
     assert setup["with"]["python-version"] == "3.14.10"
 
 
+@pytest.mark.parametrize("runtime_only", [False, True])
+def test_setup_python_env_installs_locked_dependencies_for_each_mode(work_dir, runtime_only):
+    action_path = REPO / ".github" / "actions" / "setup-python-env" / "action.yml"
+    action = yaml.safe_load(action_path.read_text(encoding="utf-8"))
+    install = next(step for step in action["runs"]["steps"] if step["name"] == "Install dependencies")
+    uv = work_dir / "uv"
+    uv.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+    uv.chmod(0o755)
+    mode = "true" if runtime_only else action.get("inputs", {}).get("runtime-only", {}).get("default", "false")
+    result = subprocess.run(
+        ["bash", "-c", install["run"]], cwd=work_dir, capture_output=True, text=True,
+        env={
+            **os.environ,
+            "PATH": f"{work_dir}{os.pathsep}{os.environ['PATH']}",
+            "RUNTIME_ONLY": mode,
+        },
+    )
+    expected = ["sync", "--locked", "--no-dev"] if runtime_only else ["sync", "--locked"]
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == expected
+
+
 def _step(job, name):
     return next(step for step in job["steps"] if step.get("name") == name)
 
@@ -367,7 +428,7 @@ def test_dependency_merge_has_single_writer_and_main_only_execution():
     workflow = load_workflow("dependency-merge.yml")
     events = workflow[True]
     assert set(events) == {"workflow_run", "workflow_dispatch"}
-    assert events["workflow_run"]["workflows"] == ["CI", "CodeQL"]
+    assert events["workflow_run"]["workflows"] == ["CI"]
     assert events["workflow_dispatch"]["inputs"]["dry_run"]["default"] is True
     assert workflow["concurrency"] == {"group": "dependency-merge", "cancel-in-progress": False}
 
@@ -479,6 +540,7 @@ def test_dependency_merge_manual_reconcile_passes_arguments(work_dir):
         dry_run="true",
     )
     assert result.returncode == 0, result.stderr
+    assert log.startswith("run --no-sync python ")
     assert "--reconcile" in log
     assert "--dry-run true" in log
     assert "--head-sha" not in log
@@ -724,20 +786,41 @@ def test_ci_fetch_range_unrelated_histories(work_dir, forced):
     assert "1048577" in result.stdout
 
 
-def test_pipeline_product_paths_derive_rulesets_from_config():
-    workflow = load_workflow("pipeline.yml")
-    config = yaml.safe_load((REPO / "config.yaml").read_text(encoding="utf-8"))
-    expected = [
-        f"rulesets={config['paths']['rulesets_dir']}",
-        f"txt={config['paths']['merged_output_dir']}",
-        f"mrs={config['paths']['mrs_output_dir']}",
-    ]
-    for job_name in ("build", "publish"):
-        step = next(s for s in workflow["jobs"][job_name]["steps"] if s.get("id") == "product-paths")
-        assert 'get("paths", "rulesets_dir"' in step["run"]
-        result = _run_python_body(_heredoc_body(step["run"]))
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.split() == expected
+@pytest.mark.parametrize("job_name", ["build", "publish"])
+@pytest.mark.parametrize(
+    ("log_dir", "log_output"),
+    [
+        ("diagnostics/[runs]", "diagnostics/[[]runs]"),
+        ("!logs", "!logs"),
+        (".diagnostics", ".diagnostics"),
+        ("diagnostics/run\nother", None),
+    ],
+    ids=["literal-glob-characters", "leading-exclamation", "hidden-directory", "multiline-path"],
+)
+def test_pipeline_resolves_configured_product_and_log_paths(work_dir, job_name, log_dir, log_output):
+    config = {"paths": {
+        "rulesets_dir": "products/base",
+        "merged_output_dir": "products/text",
+        "mrs_output_dir": "products/mrs",
+        "log_dir": log_dir,
+    }}
+    (work_dir / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    job = load_workflow("pipeline.yml")["jobs"][job_name]
+    paths = _step(job, "解析产物目录")
+
+    result = _run_python_body(_heredoc_body(paths["run"]), cwd=work_dir)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    outputs = dict(line.split("=", 1) for line in result.stdout.splitlines())
+    expected = {"rulesets": "products/base", "txt": "products/text", "mrs": "products/mrs"}
+    if log_output is not None:
+        expected["logs"] = log_output
+    assert outputs == expected
+    upload = _step(job, "上传运行日志")
+    if log_dir.startswith("."):
+        assert upload["with"].get("include-hidden-files") is True
+    assert upload["with"]["path"] == "./${{ steps.product-paths.outputs.logs }}/run-*.log"
+    assert "steps.product-paths.outputs.logs != ''" in upload["if"]
 
 
 def test_rulesets_artifact_upload_and_download_use_configured_path():
@@ -1111,10 +1194,6 @@ def test_kernel_bump_amd64_validation_rechecks_live_latest():
     assert names.index("记录当前钉扎版本") < names.index("在干净检出中重建配置")
     assert names.index("在干净检出中重建配置") < names.index("独立复核实时 latest 与版本单调性")
 
-    current = steps[names.index("记录当前钉扎版本")]
-    assert "read_metadata" in current["run"]
-    assert 'print("tag=" + read_metadata()["pinned_version"])' in current["run"]
-
     recheck = steps[names.index("独立复核实时 latest 与版本单调性")]
     assert recheck["env"]["CANDIDATE_TAG"] == "${{ needs.prepare.outputs.tag }}"
     assert recheck["env"]["CURRENT_TAG"] == "${{ steps.current.outputs.tag }}"
@@ -1126,6 +1205,44 @@ def test_kernel_bump_amd64_validation_rechecks_live_latest():
     assert "if candidate_published < current_published:" in script
     assert "::error::" in script
     assert "sys.exit(1)" in script
+
+
+@pytest.mark.parametrize("missing", ["kernel_sha256", "kernel_sha256_arm64"])
+def test_amd64_records_previous_tag_when_one_old_hash_needs_backfill(work_dir, missing):
+    metadata = {"pinned_version": "v1.0.0", "kernel_sha256": "a" * 64, "kernel_sha256_arm64": "b" * 64}
+    metadata[missing] = ""
+    (work_dir / "config.yaml").write_text(yaml.safe_dump({"mihomo": metadata}), encoding="utf-8")
+    current = _step(load_workflow("kernel-bump.yml")["jobs"]["validate_amd64"], "记录当前钉扎版本")
+
+    result = _run_python_body(_heredoc_body(current["run"]), cwd=work_dir)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines() == ["tag=v1.0.0"]
+
+
+@pytest.mark.parametrize("current", ["v1.0.0", "v2.0.0"])
+def test_amd64_uses_latest_response_for_candidate_publication_time(work_dir, monkeypatch, current):
+    metadata = {"pinned_version": "v2.0.0", "kernel_sha256": "a" * 64, "kernel_sha256_arm64": "b" * 64}
+    (work_dir / "config.yaml").write_text(yaml.safe_dump({"mihomo": metadata}), encoding="utf-8")
+    requests = []
+
+    def fetch_release(request, timeout):
+        endpoint = request.full_url.rsplit("/", 1)[-1]
+        requests.append(endpoint)
+        release = {"tag_name": "v2.0.0", "published_at": "2026-11-02T00:00:00Z"}
+        if endpoint == "v1.0.0":
+            release = {"tag_name": endpoint, "published_at": "2026-11-01T00:00:00Z"}
+        return io.BytesIO(json.dumps(release).encode())
+
+    monkeypatch.chdir(work_dir)
+    monkeypatch.setenv("CURRENT_TAG", current)
+    monkeypatch.setenv("CANDIDATE_TAG", "v2.0.0")
+    monkeypatch.setattr("urllib.request.urlopen", fetch_release)
+    step = _step(load_workflow("kernel-bump.yml")["jobs"]["validate_amd64"], "独立复核实时 latest 与版本单调性")
+
+    exec(compile(_heredoc_body(step["run"]), ".github/workflows/kernel-bump.yml", "exec"), {})
+
+    assert requests == (["latest", current] if current == "v1.0.0" else ["latest"])
 
 
 def test_kernel_bump_commit_requires_both_architecture_validations():

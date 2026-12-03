@@ -1,6 +1,11 @@
 name: 'Setup Python Environment'
 description: 'Install Python, uv, and project dependencies'
 
+inputs:
+  runtime-only:
+    description: 'Install runtime dependencies without the dev group'
+    default: 'false'
+
 runs:
   using: 'composite'
   steps:
@@ -17,7 +22,14 @@ runs:
 
     - name: Install dependencies
       shell: bash
-      run: uv sync --locked
+      env:
+        RUNTIME_ONLY: ${{ inputs.runtime-only }}
+      run: |
+        args=(--locked)
+        if [ "$RUNTIME_ONLY" = "true" ]; then
+          args+=(--no-dev)
+        fi
+        uv sync "${args[@]}"
 
     - name: Add venv to PATH
       shell: bash

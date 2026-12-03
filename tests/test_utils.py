@@ -158,11 +158,17 @@ class TestDirHash:
         assert count == 1
         assert digest
 
-    def test_hidden_files_skipped(self, tmp_path):
+    def test_hidden_files_and_directories_do_not_change_hash(self, tmp_path):
+        keep = tmp_path / "keep.txt"
+        keep.write_text("k", encoding="utf-8")
+        visible = utils.dir_hash(str(tmp_path), "*.txt")
         (tmp_path / ".hidden.txt").write_text("h", encoding="utf-8")
-        (tmp_path / "keep.txt").write_text("k", encoding="utf-8")
-        _digest, count = utils.dir_hash(str(tmp_path), "*.txt")
-        assert count == 1
+        (tmp_path / ".hidden").mkdir()
+        (tmp_path / ".hidden" / "nested.txt").write_text("nested", encoding="utf-8")
+
+        assert utils.dir_hash(str(tmp_path), "*.txt") == visible
+        keep.unlink()
+        assert utils.dir_hash(str(tmp_path), "*.txt") == ("", 0)
 
     def test_nested_dirs_included(self, tmp_path):
         (tmp_path / "a" / "b").mkdir(parents=True)
@@ -170,9 +176,17 @@ class TestDirHash:
         _digest, count = utils.dir_hash(str(tmp_path), "*.txt")
         assert count == 1
 
-    def test_stable_across_calls(self, tmp_path):
+    def test_hash_is_stable_across_file_enumeration_order(self, tmp_path, monkeypatch):
         (tmp_path / "a.txt").write_text("a", encoding="utf-8")
-        assert utils.dir_hash(str(tmp_path), "*.txt") == utils.dir_hash(str(tmp_path), "*.txt")
+        (tmp_path / "b.txt").write_text("b", encoding="utf-8")
+        expected = utils.dir_hash(str(tmp_path), "*.txt")
+        rglob = type(tmp_path).rglob
+
+        def reverse_paths(path, pattern):
+            return reversed(list(rglob(path, pattern)))
+
+        monkeypatch.setattr(type(tmp_path), "rglob", reverse_paths)
+        assert utils.dir_hash(str(tmp_path), "*.txt") == expected
 
     def test_content_change_changes_digest(self, tmp_path):
         f = tmp_path / "a.txt"

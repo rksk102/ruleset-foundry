@@ -1339,26 +1339,22 @@ class TestBumpConfigSuccess:
 
         monkeypatch.setattr(convert_mrs, "select_kernel_asset", fake_select)
         downloads = []
-        monkeypatch.setattr(
-            convert_mrs,
-            "_download_kernel",
-            lambda url, expected_digest=None, output_path=None: downloads.append(
-                (url, expected_digest, str(output_path))
-            ),
-        )
-        verifications = []
-        monkeypatch.setattr(
-            convert_mrs,
-            "verify_kernel_file",
-            lambda path, expected_sha, *a, expected_arch=None, **k: (
-                verifications.append((str(path), expected_arch)) or "d" * 64
-            ),
-        )
-        hashes = {
-            str(work_dir / "cache" / "mihomo-amd64"): "e" * 64,
-            str(work_dir / "cache" / "mihomo-arm64"): "f" * 64,
-        }
-        monkeypatch.setattr(convert_mrs, "file_sha256", lambda path: hashes[str(path)])
+        binaries = {"amd64": elf_binary(62), "arm64": elf_binary(183)}
+
+        def download(url, expected_digest=None, output_path=None):
+            downloads.append((url, expected_digest, str(output_path)))
+            arch = output_path.name.removeprefix("mihomo-")
+            output_path.write_bytes(binaries[arch])
+
+        hash_reads = []
+        file_sha256 = convert_mrs.file_sha256
+
+        def record_sha256(path):
+            hash_reads.append(Path(path).name)
+            return file_sha256(path)
+
+        monkeypatch.setattr(convert_mrs, "_download_kernel", download)
+        monkeypatch.setattr(convert_mrs, "file_sha256", record_sha256)
         monkeypatch.setattr(convert_mrs, "_verify_kernel", lambda *a, **k: "Mihomo Meta v9.9.9")
         monkeypatch.setattr(convert_mrs, "_smoke_convert", lambda *a, **k: None)
         monkeypatch.setattr(convert_mrs, "current_kernel_arch", lambda: "amd64")
@@ -1369,17 +1365,14 @@ class TestBumpConfigSuccess:
 
         text = cfg.read_text(encoding="utf-8")
         assert 'pinned_version: "v9.9.9"' in text
-        assert f'kernel_sha256: "{"e" * 64}"' in text
-        assert f'kernel_sha256_arm64: "{"f" * 64}"' in text
+        assert f'kernel_sha256: "{hashlib.sha256(binaries["amd64"]).hexdigest()}"' in text
+        assert f'kernel_sha256_arm64: "{hashlib.sha256(binaries["arm64"]).hexdigest()}"' in text
         assert gh_output.read_text(encoding="utf-8") == "changed=true\ntag=v9.9.9\n"
         assert downloads == [
             ("https://example.com/amd64-kernel.gz", "sha256:" + "c" * 64, str(work_dir / "cache" / "mihomo-amd64")),
             ("https://example.com/arm64-kernel.gz", "sha256:" + "c" * 64, str(work_dir / "cache" / "mihomo-arm64")),
         ]
-        assert verifications == [
-            (str(work_dir / "cache" / "mihomo-amd64"), "amd64"),
-            (str(work_dir / "cache" / "mihomo-arm64"), "arm64"),
-        ]
+        assert hash_reads == ["mihomo-amd64", "mihomo-arm64"]
 
 
 class TestBumpConfigRecomputesSameTag:
@@ -1426,8 +1419,9 @@ class TestBumpConfigRecomputesSameTag:
             lambda url, expected_digest=None, output_path=None: downloads.append((url, str(output_path))),
         )
         computed = {"amd64": self.AMD64_SHA, "arm64": self.ARM64_SHA}
-        monkeypatch.setattr(convert_mrs, "file_sha256", lambda path: computed[Path(path).name.rsplit("-", 1)[-1]])
-        monkeypatch.setattr(convert_mrs, "verify_kernel_file", lambda *a, **k: "d" * 64)
+        monkeypatch.setattr(
+            convert_mrs, "verify_kernel_file", lambda *a, expected_arch, **k: computed[expected_arch],
+        )
         kernel_runs = []
         monkeypatch.setattr(
             convert_mrs, "_verify_kernel", lambda *a, **k: kernel_runs.append(Path(a[0])) or "Mihomo Meta v9.9.9"

@@ -11,42 +11,30 @@ def domains(lines, kind="exact"):
 
 
 class TestDomainKind:
-    def test_suffix_kind_promotes_bare_domain(self):
-        assert domains(["example.com"], "suffix") == ["+.example.com"]
-
-    def test_suffix_kind_promotes_multi_label_and_single_label(self):
-        assert domains(["ads.example.com", "local"], "suffix") == [
-            "+.ads.example.com",
-            "+.local",
-        ]
-
-    def test_suffix_kind_keeps_full_prefix_exact(self):
-        assert domains(["full:api.example.com"], "suffix") == ["api.example.com"]
-
-    def test_suffix_kind_keeps_explicit_suffix_unchanged(self):
-        assert domains(["domain:example.com"], "suffix") == ["+.example.com"]
-
-    def test_suffix_kind_preserves_wildcard_and_subdomain_forms(self):
-        result = domains(["*.example.com", ".sub.example.com"], "suffix")
-        assert result == ["*.example.com", ".sub.example.com"]
-
-    def test_suffix_kind_promotes_unmarked_only(self):
-        _result, stats = processor.process_domain_detailed(
-            ["a.com", "full:b.com", "host:c.com", "domain:d.com"], "suffix"
+    def test_suffix_kind_promotes_only_unmarked_entries_and_counts_each_form(self):
+        result, stats = processor.process_domain_detailed(
+            [
+                "ads.example.com", "bare.example", "local",
+                "full:api.example.com", "host:cdn.example.com", "domain:example.com",
+                "*.wild.example", ".sub.example",
+            ],
+            "suffix",
         )
-        assert stats["suffix_promoted"] == 1
+        assert result == [
+            "*.wild.example",
+            "+.ads.example.com",
+            "+.bare.example",
+            "+.example.com",
+            "+.local",
+            ".sub.example",
+            "api.example.com",
+            "cdn.example.com",
+        ]
+        assert stats["suffix_promoted"] == 3
         assert stats["relaxed_exact"] == 2
         assert stats["suffix"] == 1
-
-    def test_suffix_kind_counts_promotions(self):
-        _result, stats = processor.process_domain_detailed(["a.com", "b.com", "full:c.com"], "suffix")
-        assert stats["suffix_promoted"] == 2
-        assert stats["relaxed_exact"] == 1
-
-    def test_exact_kind_counts_no_promotions(self):
-        _result, stats = processor.process_domain_detailed(["a.com"], "exact")
-        assert stats["suffix_promoted"] == 0
-        assert stats["relaxed_exact"] == 1
+        assert stats["wildcard"] == 1
+        assert stats["subdomain"] == 1
 
     def test_suffix_promotion_does_not_drop_entries(self):
         lines = ["a.com", "b.example.com", "full:c.net", "*.d.org", ".e.io", "f"]
@@ -60,8 +48,11 @@ class TestDomainCleaning:
     def clean(self, lines):
         return domains(lines)
 
-    def test_plain_domain_kept_as_exact(self):
-        assert self.clean(["example.com"]) == ["example.com"]
+    def test_plain_domain_is_counted_as_exact_without_promotion(self):
+        result, stats = processor.process_domain_detailed(["example.com"], "exact")
+        assert result == ["example.com"]
+        assert stats["suffix_promoted"] == 0
+        assert stats["relaxed_exact"] == 1
 
     def test_exception_rule_dropped_and_counted(self):
         result, stats = processor.process_domain_detailed(["@@ads.example.com", "ads.example.com"])
@@ -81,9 +72,6 @@ class TestDomainCleaning:
     def test_domain_suffix_prefix_preserved_as_suffix(self):
         assert self.clean(["domain-suffix:example.com"]) == ["+.example.com"]
         assert self.clean(["domain:example.com"]) == ["+.example.com"]
-
-    def test_explicit_suffix_prefix_preserved(self):
-        assert self.clean(["+.example.com"]) == ["+.example.com"]
 
     def test_suffix_counter(self):
         result, stats = processor.process_domain_detailed(["+.a.com", "domain:b.com"])
@@ -133,9 +121,9 @@ class TestDomainCleaning:
         assert stats["subdomain"] == 1
 
     def test_bare_single_label_kept_and_counted(self):
-        result, stats = processor.process_domain_detailed(["localhost"])
-        assert result == ["localhost"]
-        assert stats["bare_single_label"] == 1
+        result, stats = processor.process_domain_detailed(["localhost", "no-dots"])
+        assert result == ["localhost", "no-dots"]
+        assert stats["bare_single_label"] == 2
 
     def test_bare_rule_type_keywords_not_treated_as_domains(self):
         result, stats = processor.process_domain_detailed(["MATCH", "DOMAIN", "GEOIP", "RULE-SET", "DST-IP-CIDR"])
@@ -238,9 +226,6 @@ class TestDomainCleaning:
             )
             == []
         )
-
-    def test_single_label_is_not_malformed(self):
-        assert self.clean(["no-dots"]) == ["no-dots"]
 
     def test_idn_kept(self):
         assert self.clean(["例え.jp"]) == ["例え.jp"]

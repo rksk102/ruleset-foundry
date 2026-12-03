@@ -17,6 +17,7 @@ jobs:
   osv-scanner:
     name: "OSV 依赖漏洞扫描"
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       actions: read
       contents: read
@@ -29,6 +30,7 @@ jobs:
       - name: "Prepare scanner entrypoint"
         run: |
           mkdir -p work_dir
+          rm -f results.sarif
           cat > work_dir/osv-scan-entrypoint.sh <<'BASH'
           set -euo pipefail
           stderr_file=$(mktemp work_dir/osv-stderr.XXXXXXXX)
@@ -83,6 +85,7 @@ jobs:
               raise SystemExit(1)
           PY
       - name: "Run osv-scanner-reporter"
+        id: reporter
         uses: docker://ghcr.io/google/osv-scanner-action@sha256:3fa25659351c9a5527b30d73b6f3c2ee0bcac106d6220948211d87379d08f243  # v2.7.1
         with:
           entrypoint: /root/osv-reporter
@@ -91,21 +94,35 @@ jobs:
             --new=results.json
             --gh-annotations=false
             --fail-on-vuln=true
+      - name: "Check SARIF report"
+        id: sarif
+        if: ${{ !cancelled() && (steps.reporter.outcome == 'success' || steps.reporter.outcome == 'failure') }}
+        env:
+          REPORTER_OUTCOME: ${{ steps.reporter.outcome }}
+        run: |
+          if [ -s results.sarif ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          elif [ "$REPORTER_OUTCOME" = "success" ]; then
+            echo "::error::OSV-Scanner reporter did not produce results.sarif."
+            exit 1
+          fi
       - name: "Upload artifact"
         id: upload_artifact
-        if: "${{ !cancelled() }}"
+        if: "${{ !cancelled() && steps.sarif.outputs.ready == 'true' }}"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: OSV Scanner SARIF file
           path: results.sarif
           retention-days: 5
+          if-no-files-found: error
       - name: "Upload to code-scanning"
-        if: "${{ !cancelled() }}"
+        id: upload_sarif
+        if: "${{ !cancelled() && steps.sarif.outputs.ready == 'true' }}"
         uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066  # v4.39.3
         with:
           sarif_file: results.sarif
       - name: "Print Code Scanning URL"
-        if: "${{ !cancelled() }}"
+        if: "${{ !cancelled() && steps.upload_sarif.outcome == 'success' }}"
         run: |
           echo "View the OSV-Scanner results in the 'Security' tab of this repository."
           echo "${{ github.server_url }}/${{ github.repository }}/security/code-scanning?query=is%3Aopen+branch:${GITHUB_REF_NAME}+tool%3Aosv-scanner"
