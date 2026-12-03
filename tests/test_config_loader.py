@@ -226,36 +226,23 @@ class TestPathRelationshipValidation:
             path_config({"merged_output_dir": "shared/logs", "log_dir": "shared"}),
             path_config({"rulesets_dir": "shared", "mrs_output_dir": "shared\\mrs"}),
             path_config({"log_dir": "shared"}, {"kernel_cache_path": "shared"}),
-        ],
-    )
-    def test_directories_must_not_equal_or_nest(self, work_dir, monkeypatch, body):
-        use_config(work_dir, monkeypatch, body)
-        with pytest.raises(config_loader.ConfigError, match="路径冲突"):
-            config_loader.load_config()
-
-    @pytest.mark.parametrize(
-        "body",
-        [
             path_config({"rulesets_dir": "shared/rulesets", "sources_file": "shared/rulesets/sources.urls"}),
             path_config({"merged_output_dir": "shared/merged", "sources_file": "shared/merged/sources.urls"}),
             path_config({"mrs_output_dir": "shared/mrs", "sources_file": "shared/mrs/sources.urls"}),
             path_config({"log_dir": "shared/logs", "sources_file": "shared/logs/sources.urls"}),
             path_config({"sources_file": "shared/kernel/sources.urls"}, {"kernel_cache_path": "shared/kernel"}),
-        ],
-    )
-    def test_sources_file_must_not_live_under_directory(self, work_dir, monkeypatch, body):
-        use_config(work_dir, monkeypatch, body)
-        with pytest.raises(config_loader.ConfigError, match="路径冲突"):
-            config_loader.load_config()
-
-    @pytest.mark.parametrize(
-        "body",
-        [
             path_config({"rulesets_dir": "shared/rulesets", "sources_file": "shared/rulesets"}),
             path_config({"sources_file": "shared/kernel"}, {"kernel_cache_path": "shared/kernel"}),
         ],
+        ids=[
+            "equal-output-directories", "nested-case-insensitive", "nested-under-logs",
+            "nested-with-backslash", "logs-equal-kernel-cache",
+            "sources-inside-rulesets", "sources-inside-merged-txt", "sources-inside-mrs",
+            "sources-inside-logs", "sources-inside-kernel-cache",
+            "sources-equal-rulesets", "sources-equal-kernel-cache",
+        ],
     )
-    def test_sources_file_must_not_equal_directory(self, work_dir, monkeypatch, body):
+    def test_overlapping_configured_paths_are_rejected(self, work_dir, monkeypatch, body):
         use_config(work_dir, monkeypatch, body)
         with pytest.raises(config_loader.ConfigError, match="路径冲突"):
             config_loader.load_config()
