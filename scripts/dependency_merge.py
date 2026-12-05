@@ -9,22 +9,18 @@
 - ``statusCheckRollup`` 用于观察状态；必需 CI 另经 REST 核验 Actions App、精确 PR/head 与同一 CI attempt，
   ``--match-head-commit`` 负责兜底读取与合并之间的 head 漂移；
 - 已 MERGED 视为幂等成功，不再合并/评论；合并后回读确认 MERGED，评论失败只告警。
-- 暂时性等待（mergeable 计算、检查传播）只在本次事件内按 ``--wait-attempts`` 有界重评；
-  ``--wait-budget`` 同时约束评估、等待和单次 gh 调用的总耗时，不使用定时补扫；
-  确定性 block/error 不重试。
+- 单次事件只评估一次；等待、阻塞或错误均返回，不做睡眠重评或定时补扫。
 
 退出码：0 = merge/wait/block；1 = 配置、API 或合并错误（reconcile 中单个 PR 出错
 会继续处理其余 PR，最后仍以 1 退出）。
 """
 
 import argparse
-import contextlib
 import json
 import os
 import re
 import subprocess
 import sys
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -39,8 +35,6 @@ from logger import error, gh_error, info, success, warning
 
 GH_TIMEOUT = 120
 DEFAULT_CONFIG_PATH = ".github/dependency-merge.yml"
-DEFAULT_WAIT_DELAY = 20.0
-MAX_WAIT_ATTEMPTS = 30
 LIST_LIMIT = 100
 SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
 BRANCH_RE = re.compile(r"^dependabot/[^/]+(/[^/]+)+$")
@@ -228,7 +222,7 @@ def load_config(path=DEFAULT_CONFIG_PATH):
     return parse_config(data)
 
 
-def subprocess_runner(cmd_list, timeout=GH_TIMEOUT):
+def subprocess_runner(cmd_list):
     """生产 runner：调用 gh CLI。GH_TOKEN 只从环境读取，不写入日志。"""
     if not os.environ.get("GH_TOKEN", "").strip():
         raise GhError("GH_TOKEN 未设置，拒绝在没有令牌的情况下调用 gh")
@@ -238,10 +232,10 @@ def subprocess_runner(cmd_list, timeout=GH_TIMEOUT):
             capture_output=True,
             text=True,
             check=True,
-            timeout=timeout,
+            timeout=GH_TIMEOUT,
         )
     except subprocess.TimeoutExpired as exc:
-        raise GhError(f"gh CLI 超时（>{timeout:g}s）: {' '.join(cmd_list)}") from exc
+        raise GhError(f"gh CLI 超时（>{GH_TIMEOUT}s）: {' '.join(cmd_list)}") from exc
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or "").strip()
         raise GhError(f"gh CLI 失败: {' '.join(cmd_list)}: {detail}") from exc
@@ -258,24 +252,9 @@ class Gh:
     def __init__(self, repository, runner=None):
         self.repository = repository
         self.runner = runner or subprocess_runner
-        self._deadline = None
-
-    @contextlib.contextmanager
-    def deadline(self, deadline):
-        previous = self._deadline
-        self._deadline = deadline
-        try:
-            yield
-        finally:
-            self._deadline = previous
 
     def _run(self, args):
-        timeout = GH_TIMEOUT
-        if self._deadline is not None:
-            timeout = min(timeout, self._deadline - time.monotonic())
-            if timeout <= 0:
-                raise GhError("重试总预算已用尽，拒绝继续调用 gh")
-        return self.runner(list(args), timeout=timeout)
+        return self.runner(list(args))
 
     def _json(self, args):
         raw = self._run(args)
@@ -753,35 +732,13 @@ def _locate_pr(gh, pr_number, head_branch, head_sha):
     return prs[0]
 
 
-def run_single(
-    gh, config, pr_number=None, head_branch=None, head_sha=None, dry_run=False,
-    wait_attempts=0, wait_delay=DEFAULT_WAIT_DELAY, wait_budget=0,
-):
+def run_single(gh, config, pr_number=None, head_branch=None, head_sha=None, dry_run=False):
     if pr_number is None and not head_branch:
         raise GhError("必须提供 PR 编号或 head 分支")
-    if wait_budget < 0:
-        raise GhError("重试总预算必须是非负秒数")
-    if wait_attempts and wait_budget <= 0:
-        raise GhError("启用重试时必须提供正数总预算")
-    deadline = time.monotonic() + wait_budget if wait_budget else None
-    for attempt in range(wait_attempts + 1):
-        with gh.deadline(deadline):
-            pr = _locate_pr(gh, pr_number, head_branch, head_sha)
-            if isinstance(pr, Decision):
-                return pr
-            decision = process_pr(gh, config, pr, expected_sha=head_sha, dry_run=dry_run)
-        if decision.kind != WAIT_KIND or attempt >= wait_attempts:
-            return decision
-        remaining = deadline - time.monotonic() if deadline is not None else wait_delay
-        if remaining <= 0:
-            return decision
-        delay = min(wait_delay, remaining)
-        # mergeable 计算与 check-run 传播是暂时的；只在本次事件内有界重评，不新增定时触发。
-        info(
-            f"PR #{decision.pr_number} 暂时等待，{delay:g}s 后重新评估"
-            f"（剩余 {wait_attempts - attempt} 次）: {decision.reason}"
-        )
-        time.sleep(delay)
+    pr = _locate_pr(gh, pr_number, head_branch, head_sha)
+    if isinstance(pr, Decision):
+        return pr
+    return process_pr(gh, config, pr, expected_sha=head_sha, dry_run=dry_run)
 
 
 def run_reconcile(gh, config, dry_run=False):
@@ -861,27 +818,6 @@ def _parse_args(argv=None):
     targets.add_argument("--reconcile", action="store_true", help="扫描所有开放 PR 并逐个评估")
     parser.add_argument("--head-sha", help="期望的 head SHA；workflow_run 调用方必须提供")
     parser.add_argument(
-        "--wait-attempts",
-        type=int,
-        default=0,
-        metavar="N",
-        help=f"等待判定的额外重评次数（0-{MAX_WAIT_ATTEMPTS}），仅用于单个 PR",
-    )
-    parser.add_argument(
-        "--wait-delay",
-        type=float,
-        default=DEFAULT_WAIT_DELAY,
-        metavar="SECONDS",
-        help="两次重评之间的间隔秒数",
-    )
-    parser.add_argument(
-        "--wait-budget",
-        type=float,
-        default=0,
-        metavar="SECONDS",
-        help="单 PR 评估、等待和 gh 调用的总时间预算；启用重试时必须为正数",
-    )
-    parser.add_argument(
         "--dry-run",
         type=_parse_bool,
         default=False,
@@ -892,18 +828,6 @@ def _parse_args(argv=None):
     args.head_sha = args.head_sha or None
     if args.reconcile and args.head_sha:
         parser.error("--reconcile 不能与 --head-sha 同时使用")
-    if args.reconcile and args.wait_attempts:
-        parser.error("--reconcile 不能与 --wait-attempts 同时使用")
-    if args.reconcile and args.wait_budget:
-        parser.error("--reconcile 不能与 --wait-budget 同时使用")
-    if not 0 <= args.wait_attempts <= MAX_WAIT_ATTEMPTS:
-        parser.error(f"--wait-attempts 必须在 0-{MAX_WAIT_ATTEMPTS} 之间")
-    if not args.wait_delay >= 0:
-        parser.error("--wait-delay 必须是非负秒数")
-    if args.wait_budget < 0:
-        parser.error("--wait-budget 必须是非负秒数")
-    if args.wait_attempts and args.wait_budget <= 0:
-        parser.error("--wait-attempts 大于 0 时 --wait-budget 必须为正数")
     if args.head_sha and not SHA_RE.fullmatch(args.head_sha):
         parser.error("--head-sha 必须是 40-64 位小写十六进制提交 SHA")
     return args
@@ -932,9 +856,6 @@ def main(argv=None, runner=None):
                     head_branch=args.head_branch,
                     head_sha=args.head_sha,
                     dry_run=args.dry_run,
-                    wait_attempts=args.wait_attempts,
-                    wait_delay=args.wait_delay,
-                    wait_budget=args.wait_budget,
                 )
             ]
     except GhError as exc:

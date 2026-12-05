@@ -99,10 +99,6 @@ jobs:
             if [ -n "${HEAD_SHA:-}" ]; then
               args+=(--head-sha "$HEAD_SHA")
             fi
-            if [ "${{ github.event_name }}" = "workflow_run" ]; then
-              # 总预算包含 API 耗时，必须小于 job 超时；次数只限制重评频率。
-              args+=(--wait-attempts 12 --wait-delay 20 --wait-budget 240)
-            fi
             if [ -n "${PR_NUMBER:-}" ]; then
               args+=(--pr-number "$PR_NUMBER")
             elif [ -n "${HEAD_BRANCH:-}" ]; then

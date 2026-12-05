@@ -142,9 +142,9 @@ class FakeGh:
     def fail_when(self, predicate):
         self.failures.append(predicate)
 
-    def __call__(self, cmd, timeout=None):
+    def __call__(self, cmd):
         cmd = list(cmd)
-        self.calls.append((cmd, timeout))
+        self.calls.append(cmd)
         for predicate in self.failures:
             if predicate(cmd):
                 raise dm.GhError("注入的 gh 失败")
@@ -271,11 +271,11 @@ def run_pr(pr, *, config=CONFIG, dry_run=True, expected_sha=None, use_branch=Fal
 
 
 def merge_calls(fake):
-    return [cmd for cmd, _timeout in fake.calls if cmd[:2] == ["pr", "merge"]]
+    return [call for call in fake.calls if call[:2] == ["pr", "merge"]]
 
 
 def comment_calls(fake):
-    return [cmd for cmd, _timeout in fake.calls if cmd[:2] == ["pr", "comment"]]
+    return [call for call in fake.calls if call[:2] == ["pr", "comment"]]
 
 
 def write_config(work_dir, data=None):
@@ -299,7 +299,7 @@ def test_pr40_like_eligible_pr_is_dry_run_merge():
     assert comment_calls(fake) == []
 
 
-def test_real_merge_uses_plain_merge_and_exact_head_sha():
+def test_real_merge_uses_plain_merge_exact_head_sha_and_comment():
     decision, fake = run_pr(make_pr(), dry_run=False)
 
     assert decision.kind == dm.MERGE_KIND
@@ -308,11 +308,6 @@ def test_real_merge_uses_plain_merge_and_exact_head_sha():
         ["pr", "merge", "40", "--repo", REPO, "--merge", "--match-head-commit", SHA]
     ]
     assert fake.prs[40]["state"] == "MERGED"
-
-
-def test_successful_merge_comment_contains_head_marker():
-    decision, fake = run_pr(make_pr(), dry_run=False)
-
     bodies = fake.comments[40]
     assert len(bodies) == 1
     body = bodies[0]
@@ -321,7 +316,6 @@ def test_successful_merge_comment_contains_head_marker():
     assert "`main` 的必需检查已通过" in body
     assert "`python-dependencies`" in body
     assert f"`{SHA[:12]}`" in body
-    assert decision.merged is True
 
 
 def test_existing_head_marker_comment_is_deduplicated():
@@ -389,7 +383,7 @@ def test_latest_complete_successful_run_is_selected():
     decision, fake = run_pr(pr)
 
     assert decision.kind == dm.MERGE_KIND
-    assert any(cmd[1].endswith("/actions/runs/140") for cmd, _timeout in fake.calls if cmd[0] == "api")
+    assert any(call[1].endswith("/actions/runs/140") for call in fake.calls if call[0] == "api")
 
 
 def test_old_failure_does_not_block_new_successful_run():
@@ -423,7 +417,7 @@ def test_checks_are_read_from_all_paginated_pages():
     decision = dm.run_single(gh, CONFIG, pr_number=40, dry_run=True)
 
     assert decision.kind == dm.MERGE_KIND
-    command = next(cmd for cmd, _timeout in fake.calls if cmd[0] == "api" and "/check-runs" in cmd[1])
+    command = next(call for call in fake.calls if call[0] == "api" and "/check-runs" in call[1])
     assert "--paginate" in command and "--slurp" in command
 
 
@@ -443,7 +437,7 @@ def test_completed_pull_request_run_can_merge_using_only_its_current_attempt():
     decision = dm.run_single(gh, CONFIG, pr_number=40)
 
     assert decision.merged is True
-    job_calls = [cmd for cmd, _timeout in fake.calls if cmd[0] == "api" and cmd[1].endswith("/jobs")]
+    job_calls = [call for call in fake.calls if call[0] == "api" and call[1].endswith("/jobs")]
     assert [call[1] for call in job_calls] == [f"repos/{REPO}/actions/runs/140/attempts/2/jobs"]
 
 
@@ -773,7 +767,7 @@ def test_already_merged_pr_skips_checks_even_when_api_fails():
     decision = dm.run_single(gh, CONFIG, pr_number=40)
 
     assert decision.already_merged is True
-    assert not [cmd for cmd, _timeout in fake.calls if cmd[0] == "api"]
+    assert not [call for call in fake.calls if call[0] == "api"]
     assert merge_calls(fake) == [] and comment_calls(fake) == []
 
 
@@ -795,7 +789,7 @@ def test_ineligible_pr_is_rejected_before_loading_ci(overrides, expected_sha, re
 
     assert decision.kind == dm.BLOCK_KIND
     assert reason in decision.reason
-    assert all(cmd[:2] == ["pr", "view"] for cmd, _timeout in fake.calls)
+    assert all(command[:2] == ["pr", "view"] for command in fake.calls)
 
 
 def test_reconcile_isolates_non_gh_error_per_pr(monkeypatch):
@@ -831,7 +825,7 @@ def test_completed_event_for_closed_pr_exits_without_loading_ci():
 
     assert decision.kind == dm.BLOCK_KIND
     assert "没有开放 PR" in decision.reason
-    assert [cmd[:2] for cmd, _timeout in fake.calls] == [["pr", "list"]]
+    assert [command[:2] for command in fake.calls] == [["pr", "list"]]
 
 
 def test_head_branch_lookup_finds_single_pr():
@@ -935,6 +929,22 @@ def test_subprocess_runner_requires_gh_token(monkeypatch):
         dm.subprocess_runner(["pr", "view", "40"])
 
 
+def test_subprocess_runner_uses_default_gh_timeout(monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    observed = []
+
+    def run(cmd, **kwargs):
+        observed.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(dm.subprocess, "run", run)
+
+    with pytest.raises(dm.GhError, match=str(dm.GH_TIMEOUT)):
+        dm.subprocess_runner(["pr", "view", "40"])
+
+    assert observed == [dm.GH_TIMEOUT]
+
+
 def test_main_dry_run_true_does_not_merge(work_dir):
     fake = FakeGh([make_pr()])
 
@@ -981,6 +991,8 @@ def test_main_wait_is_exit_zero(work_dir):
 
     assert code == 0
     assert merge_calls(fake) == []
+    assert comment_calls(fake) == []
+    assert len([call for call in fake.calls if call[:2] == ["pr", "view"]]) == 1
 
 
 def test_main_block_is_exit_zero(work_dir):
@@ -1064,227 +1076,14 @@ def test_main_appends_step_summary_without_secrets(work_dir, monkeypatch):
     assert "super-secret-token" not in text
 
 
-def test_temporary_mergeable_wait_is_re_evaluated_then_merges(monkeypatch):
+def test_wait_decision_returns_without_retry_or_write():
     pr = make_pr(mergeable="UNKNOWN")
     fake = FakeGh([pr])
     gh = dm.Gh(REPO, runner=fake)
-    sleeps = []
 
-    def settle(seconds):
-        sleeps.append(seconds)
-        fake.prs[pr["number"]]["mergeable"] = "MERGEABLE"
-
-    monkeypatch.setattr(dm.time, "sleep", settle)
-
-    decision = dm.run_single(
-        gh, CONFIG, pr_number=pr["number"], dry_run=False,
-        wait_attempts=3, wait_delay=20, wait_budget=60,
-    )
-
-    assert decision.kind == dm.MERGE_KIND and decision.merged
-    assert sleeps == [20]
-    assert len(merge_calls(fake)) == 1
-
-
-def test_persistent_wait_exhausts_budget_without_writes(monkeypatch):
-    pr = make_pr(mergeable="UNKNOWN")
-    fake = FakeGh([pr])
-    gh = dm.Gh(REPO, runner=fake)
-    sleeps = []
-    monkeypatch.setattr(dm.time, "sleep", sleeps.append)
-
-    decision = dm.run_single(
-        gh, CONFIG, pr_number=pr["number"], dry_run=False,
-        wait_attempts=2, wait_delay=20, wait_budget=60,
-    )
+    decision = dm.run_single(gh, CONFIG, pr_number=pr["number"], dry_run=False)
 
     assert decision.kind == dm.WAIT_KIND
-    assert sleeps == [20, 20]
+    assert len([call for call in fake.calls if call[:2] == ["pr", "view"]]) == 1
     assert merge_calls(fake) == []
     assert comment_calls(fake) == []
-
-
-def test_block_decision_is_not_retried(monkeypatch):
-    pr = make_pr(author={"login": "someone-else"})
-    fake = FakeGh([pr])
-    gh = dm.Gh(REPO, runner=fake)
-    sleeps = []
-    monkeypatch.setattr(dm.time, "sleep", sleeps.append)
-
-    decision = dm.run_single(
-        gh, CONFIG, pr_number=pr["number"], dry_run=False,
-        wait_attempts=3, wait_delay=20, wait_budget=60,
-    )
-
-    assert decision.kind == dm.BLOCK_KIND
-    assert sleeps == []
-    assert len([cmd for cmd, _timeout in fake.calls if cmd[:2] == ["pr", "view"]]) == 1
-
-
-def test_wait_arguments_reject_reconcile_and_out_of_range_values():
-    with pytest.raises(SystemExit):
-        dm._parse_args(["--reconcile", "--wait-attempts", "2"])
-    with pytest.raises(SystemExit):
-        dm._parse_args(["--reconcile", "--wait-budget", "240"])
-    with pytest.raises(SystemExit):
-        dm._parse_args(["--pr-number", "40", "--wait-attempts", str(dm.MAX_WAIT_ATTEMPTS + 1)])
-    with pytest.raises(SystemExit):
-        dm._parse_args(["--pr-number", "40", "--wait-delay", "-1"])
-    with pytest.raises(SystemExit):
-        dm._parse_args(["--pr-number", "40", "--wait-attempts", "1", "--wait-budget", "0"])
-    args = dm._parse_args(["--pr-number", "40"])
-    assert args.wait_attempts == 0
-    assert args.wait_budget == 0
-
-
-def test_retry_requires_positive_budget():
-    with pytest.raises(dm.GhError, match="正数总预算"):
-        dm.run_single(dm.Gh(REPO, runner=FakeGh([])), CONFIG, pr_number=40, wait_attempts=1)
-
-
-def test_retry_budget_stops_sleep_when_api_time_exhausts_it(monkeypatch):
-    fake = FakeGh([make_pr(mergeable="UNKNOWN")])
-    clock = [0.0]
-    sleeps = []
-
-    def slow_runner(cmd, timeout):
-        clock[0] += 10
-        return fake(cmd, timeout)
-
-    gh = dm.Gh(REPO, runner=slow_runner)
-    monkeypatch.setattr(dm.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(dm.time, "sleep", sleeps.append)
-
-    decision = dm.run_single(
-        gh, CONFIG, pr_number=40, dry_run=False,
-        wait_attempts=2, wait_delay=1, wait_budget=5,
-    )
-
-    assert decision.kind == dm.WAIT_KIND
-    assert sleeps == []
-    assert len([cmd for cmd, _timeout in fake.calls if cmd[:2] == ["pr", "view"]]) == 1
-    assert merge_calls(fake) == []
-
-
-def test_retry_sleep_is_clamped_and_next_call_fails_closed_at_budget(monkeypatch):
-    fake = FakeGh([make_pr(mergeable="UNKNOWN")])
-    clock = [0.0]
-    sleeps = []
-
-    def slow_runner(cmd, timeout):
-        if cmd[:2] == ["pr", "view"]:
-            clock[0] += 1
-        return fake(cmd, timeout)
-
-    def sleep(seconds):
-        sleeps.append(seconds)
-        clock[0] += seconds
-
-    gh = dm.Gh(REPO, runner=slow_runner)
-    monkeypatch.setattr(dm.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(dm.time, "sleep", sleep)
-
-    with pytest.raises(dm.GhError, match="总预算已用尽"):
-        dm.run_single(
-            gh, CONFIG, pr_number=40, dry_run=False,
-            wait_attempts=2, wait_delay=5, wait_budget=3,
-        )
-
-    assert sleeps == [2]
-    assert clock[0] == 3
-    assert len([cmd for cmd, _timeout in fake.calls if cmd[:2] == ["pr", "view"]]) == 1
-    assert merge_calls(fake) == []
-
-
-def test_retry_stops_before_sleep_when_budget_is_exhausted(monkeypatch):
-    fake = FakeGh([make_pr(mergeable="UNKNOWN")])
-    clock = [0.0]
-    sleeps = []
-
-    def slow_runner(cmd, timeout):
-        if cmd[:2] == ["pr", "view"]:
-            clock[0] += 4
-        return fake(cmd, timeout)
-
-    gh = dm.Gh(REPO, runner=slow_runner)
-    monkeypatch.setattr(dm.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(dm.time, "sleep", sleeps.append)
-
-    decision = dm.run_single(
-        gh, CONFIG, pr_number=40, dry_run=False,
-        wait_attempts=2, wait_delay=5, wait_budget=3,
-    )
-
-    assert decision.kind == dm.WAIT_KIND
-    assert sleeps == []
-    assert clock[0] == 4
-    assert len([cmd for cmd, _timeout in fake.calls if cmd[:2] == ["pr", "view"]]) == 1
-
-
-def test_retry_budget_limits_each_gh_call_timeout(monkeypatch):
-    fake = FakeGh([make_pr(mergeable="UNKNOWN")])
-    clock = [0.0]
-
-    def slow_runner(cmd, timeout):
-        if cmd[:2] == ["pr", "view"]:
-            clock[0] += 2
-        return fake(cmd, timeout)
-
-    gh = dm.Gh(REPO, runner=slow_runner)
-    monkeypatch.setattr(dm.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(dm.time, "sleep", lambda seconds: None)
-
-    dm.run_single(
-        gh, CONFIG, pr_number=40, dry_run=False,
-        wait_attempts=1, wait_delay=0, wait_budget=5,
-    )
-
-    timeouts = [timeout for cmd, timeout in fake.calls if cmd[:2] == ["pr", "view"]]
-    assert timeouts == [5, 3]
-
-
-def test_main_passes_retry_budget_to_gh_calls(work_dir, monkeypatch):
-    fake = FakeGh([make_pr(mergeable="UNKNOWN")])
-    clock = [0.0]
-    monkeypatch.setattr(dm.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(dm.time, "sleep", lambda seconds: None)
-
-    code = dm.main(
-        [
-            "--config", str(write_config(work_dir)), "--pr-number", "40",
-            "--wait-attempts", "1", "--wait-delay", "0", "--wait-budget", "5",
-        ],
-        runner=fake,
-    )
-
-    assert code == 0
-    view_timeouts = [timeout for cmd, timeout in fake.calls if cmd[:2] == ["pr", "view"]]
-    assert view_timeouts == [5, 5]
-    assert all(0 < timeout <= 5 for _cmd, timeout in fake.calls)
-
-
-def test_gh_call_is_rejected_when_retry_budget_is_exhausted(monkeypatch):
-    fake = FakeGh([make_pr()])
-    gh = dm.Gh(REPO, runner=fake)
-    monkeypatch.setattr(dm.time, "monotonic", lambda: 10)
-
-    with gh.deadline(9), pytest.raises(dm.GhError, match="总预算已用尽"):
-        gh.view_pr(40)
-
-    assert fake.calls == []
-
-
-def test_subprocess_runner_uses_supplied_timeout(monkeypatch):
-    monkeypatch.setenv("GH_TOKEN", "test-token")
-    observed = []
-
-    def run(cmd, **kwargs):
-        observed.append(kwargs["timeout"])
-        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
-
-    monkeypatch.setattr(dm.subprocess, "run", run)
-
-    with pytest.raises(dm.GhError, match="3"):
-        dm.subprocess_runner(["pr", "view", "40"], timeout=3)
-
-    assert observed == [3]
