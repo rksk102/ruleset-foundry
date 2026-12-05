@@ -18,13 +18,15 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from utils import anchor_cwd_to_repo_root
+
 MISMATCH_EXIT = 10
 ERROR_EXIT = 2
 REGULAR_BLOB_MODES = frozenset({"100644", "100755"})
 DEFAULT_MARKER = ".product-sha256"
 # 分支根目录允许出现的控制文件：忽略规则与产品哈希标记（标记名可由 --marker 指定）。
 GITIGNORE = ".gitignore"
-# 与 scripts/manifest.MANIFEST_NAME 保持一致（tests 校验）；仅 TXT 根目录下的清单除外，
+# 必须与 scripts/manifest.MANIFEST_NAME 一致；仅 TXT 根目录下的清单不发布，
 # 嵌套同名文件仍必须逐字节对账。
 MANIFEST_NAME = "products.manifest"
 
@@ -205,4 +207,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    anchor_cwd_to_repo_root()
     sys.exit(main())
