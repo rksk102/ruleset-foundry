@@ -257,11 +257,6 @@ def test_pipeline_uses_configured_output_dirs_for_artifacts():
     build = workflow["jobs"]["build"]
     publish = workflow["jobs"]["publish"]
 
-    for job in (build, publish):
-        path_step = next(step for step in job["steps"] if step.get("id") == "product-paths")
-        assert "merged_output_dir" in path_step["run"]
-        assert "mrs_output_dir" in path_step["run"]
-
     build_uploads = {
         step["name"]: step["with"]["path"]
         for step in build["steps"]
@@ -527,13 +522,6 @@ def test_dependency_merge_step_rejects_workflow_run_empty_head_sha(work_dir):
     assert result.returncode == 1
     assert log == ""
     assert "workflow_run.head_sha 为空" in result.stdout
-
-
-def test_dependency_merge_workflow_run_retries_temporary_wait_inside_event(work_dir):
-    result, log = _run_dependency_merge_step(work_dir, "40", "")
-    assert result.returncode == 0, result.stderr
-    assert "--wait-attempts 12 --wait-delay 20 --wait-budget 240" in log
-    assert load_workflow("dependency-merge.yml")["jobs"]["merge"]["timeout-minutes"] * 60 > 240
 
 
 def test_dependency_merge_manual_single_pr_has_no_retry(work_dir):

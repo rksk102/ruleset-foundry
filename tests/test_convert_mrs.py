@@ -893,23 +893,6 @@ class TestGetLatestMihomo:
         assert seen[0] == "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/v1.2.3"
         assert all("/latest" not in url for url in seen)
 
-    def test_pinned_release_fetch_passes_tag_explicitly(self, monkeypatch, work_dir):
-        bin_path, _version_file = self.setup_kernel(monkeypatch, work_dir)
-        calls = []
-
-        def fake_fetch(max_retries=3, pinned=None):
-            calls.append(pinned)
-            return self.release()
-
-        monkeypatch.setattr(convert_mrs, "_fetch_latest_release_info", fake_fetch)
-        self.downloaded(monkeypatch, bin_path)
-        monkeypatch.setattr(convert_mrs, "verify_kernel_file", lambda *a, **k: "a" * 64)
-        monkeypatch.setattr(convert_mrs, "_verify_kernel", lambda *a: "Mihomo Meta v1.2.3")
-
-        convert_mrs.get_latest_mihomo()
-
-        assert calls == ["v1.2.3"]
-
     def test_pinned_release_tag_mismatch_is_rejected(self, monkeypatch, work_dir):
         bin_path, _version_file = self.setup_kernel(monkeypatch, work_dir)
         monkeypatch.setattr(

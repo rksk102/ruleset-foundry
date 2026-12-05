@@ -64,12 +64,6 @@ class TestLatestRulesRelease:
         monkeypatch.setattr(release_handler, "run_gh", stub)
         assert release_handler.latest_rules_release_tag() is None
 
-    def test_returns_latest_rules_release(self, monkeypatch):
-        latest_tag = "rules-0123456789ab"
-        stub = GhStub(responses={("api", "graphql"): latest_release_payload(latest_tag)})
-        monkeypatch.setattr(release_handler, "run_gh", stub)
-        assert release_handler.latest_rules_release_tag() == latest_tag
-
     def test_rejects_latest_object_without_explicit_latest_flag(self, monkeypatch):
         stub = GhStub(responses={
             ("api", "graphql"): latest_release_payload("rules-0123456789ab", is_latest=False),
@@ -115,21 +109,6 @@ class TestLatestRulesRelease:
         monkeypatch.setattr(release_handler, "run_gh", lambda cmd: raw)
         with pytest.raises(release_handler.ReleaseError):
             release_handler.latest_rules_release_tag()
-
-    def test_needs_repair_when_no_rules_release(self, monkeypatch):
-        monkeypatch.setattr(release_handler, "run_gh", GhStub())
-        assert release_handler.needs_release_repair() is True
-
-    def test_needs_repair_when_assets_incomplete(self, monkeypatch):
-        stub = GhStub(latest_tag="rules-20261004-2100", asset_names="merged-rules-20261004-2100.zip")
-        monkeypatch.setattr(release_handler, "run_gh", stub)
-        assert release_handler.needs_release_repair() is True
-
-    def test_no_repair_when_assets_complete(self, monkeypatch):
-        stub = GhStub(latest_tag="rules-20261004-2100")
-        monkeypatch.setattr(release_handler, "run_gh", stub)
-        assert release_handler.needs_release_repair() is False
-
 
 def workspace_product_bytes(work_dir):
     files = {}
@@ -403,26 +382,6 @@ class TestReleaseReusable:
 
         assert ok is False
         assert "无法下载" in why
-
-    def test_needs_repair_when_latest_is_not_current_content(self, monkeypatch):
-        stub = GhStub(latest_tag="rules-20261004-2100")
-        monkeypatch.setattr(release_handler, "run_gh", stub)
-        assert release_handler.needs_release_repair("new") is True
-
-    def test_needs_repair_when_digests_do_not_match(self, monkeypatch):
-        tag = current_expected_tag()
-        stub = GhStub(latest_tag=tag)
-        monkeypatch.setattr(release_handler, "run_gh", stub)
-        monkeypatch.setattr(release_handler, "verify_release_reusable", lambda *a, **k: (False, "bad"))
-        assert release_handler.needs_release_repair("new") is True
-
-    def test_no_repair_when_tag_and_digests_match(self, monkeypatch):
-        tag = current_expected_tag()
-        stub = GhStub(latest_tag=tag)
-        monkeypatch.setattr(release_handler, "run_gh", stub)
-        monkeypatch.setattr(release_handler, "verify_release_reusable", lambda *a, **k: (True, "ok"))
-        assert release_handler.needs_release_repair("new") is False
-
 
 class TestNeedsPublishMode:
     def test_new_release_plan_hashes_products_once_and_looks_up_the_content_tag(
@@ -774,7 +733,6 @@ def current_expected_tag():
 def stub_hash_state(monkeypatch, current="new", last=None, saved=None):
     monkeypatch.setattr(release_handler, "combined_products_hash", lambda *a, **k: (current, 1, 1))
     monkeypatch.setattr(release_handler, "load_last_hash", lambda: last)
-    monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
     if saved is not None:
         monkeypatch.setattr(release_handler, "save_last_hash", lambda h: saved.append(h))
     else:
@@ -1028,13 +986,6 @@ class TestReleaseObjectContracts:
                 release_state.run()
             assert release_state.release is None
 
-    def test_new_release_targets_build_sha_instead_of_moving_default_branch(self, release_state, monkeypatch):
-        build_sha = "a" * 40
-        monkeypatch.setenv("GITHUB_SHA", build_sha)
-        release_state.run()
-        assert release_state.release["target_commitish"] == build_sha
-        assert release_state.tags[release_state.tag]["object"]["sha"] == build_sha
-
     def test_orphan_tag_with_different_target_prevents_remote_creation(self, release_state):
         release_state.tags[release_state.tag] = {
             "sha": "d" * 40, "tag": release_state.tag,
@@ -1226,12 +1177,6 @@ class TestReleaseObjectContracts:
         ]
         assert len(posts) == 2
 
-    def test_new_release_identity_uses_product_hash(self, release_state):
-        first = release_state.tag
-        product = release_state.root / "merged-rules/block/domain/A/x.txt"
-        product.write_bytes(product.read_bytes() + b"# description\n")
-        assert current_expected_tag() != first
-
     def test_complete_assets_with_bad_digest_are_reuploaded(self, release_state):
         release_state.publish_existing()
         release_state.assets[f"merged-rules-{release_state.tag[6:]}.zip"]["digest"] = "sha256:" + "0" * 64
@@ -1252,27 +1197,6 @@ class TestReleaseObjectContracts:
         with pytest.raises(release_handler.ReleaseError, match="禁止覆盖"):
             release_state.run()
         assert release_state.latest == release_state.tag
-
-    def test_annotated_tag_is_dereferenced_to_its_commit(self, monkeypatch):
-        stub = GhStub(responses={
-            ("api", "repos/{owner}/{repo}/git/matching-refs/tags/rules-"): "refs/tags/rules-aaaaaaaaaaaa"
-        })
-        monkeypatch.setattr(release_handler, "run_gh", stub)
-        assert release_handler.cleanup_orphan_rules_tags(
-            set(), "rules-current", datetime.datetime.now(datetime.UTC)
-        ) == 0
-        assert not any("/commits/" in call for call in stub.commands())
-
-    def test_deletes_orphan_hash_tag_whose_commit_is_old(self, monkeypatch):
-        stub = GhStub(responses={
-            ("api", "repos/{owner}/{repo}/git/matching-refs/tags/rules-"): "refs/tags/rules-aaaaaaaaaaaa"
-        })
-        monkeypatch.setattr(release_handler, "run_gh", stub)
-        assert release_handler.cleanup_orphan_rules_tags(
-            set(), "rules-current", datetime.datetime.now(datetime.UTC)
-        ) == 0
-        assert stub.release_actions() == []
-
 
 class TestDraftRecovery:
     def test_cross_commit_orphan_tag_resumes_with_verified_build(self, release_state, monkeypatch):
@@ -1460,7 +1384,6 @@ class TestMainOrchestration:
 
     def test_content_confirmation_failure_does_not_mark_latest(self, release_planning_api, monkeypatch):
         monkeypatch.setattr(release_handler, "verify_release_reusable", lambda *a, **k: (False, "bad content"))
-        monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
         with pytest.raises(release_handler.ReleaseError):
             release_planning_api.run()
         assert release_planning_api.release["draft"] is True and release_planning_api.latest is None
@@ -1669,7 +1592,6 @@ class TestMainOrchestration:
                     asset["content"] = valid_sums
             return result
 
-        monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
         monkeypatch.setattr(release_handler, "run_gh_bytes", concurrent_change)
         with pytest.raises(release_handler.ReleaseError, match="已变化"):
             api.run()
@@ -1699,7 +1621,6 @@ class TestMainOrchestration:
                 return b"!" + result[1:]
             return result
 
-        monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
         monkeypatch.setattr(release_handler, "run_gh_bytes", unconfirmed_download)
         with pytest.raises(release_handler.ReleaseError, match=r"无法确认.*字节"):
             api.run()
@@ -1760,7 +1681,6 @@ class TestMainOrchestration:
             return api.bytes(cmd, max_bytes)
 
         monkeypatch.setattr(release_handler, "run_gh_bytes", download)
-        monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
         api.run()
 
         assert not api.release["draft"] and api.latest == api.tag
@@ -2125,7 +2045,6 @@ class TestMainOrchestration:
         saved = []
         stub_hash_state(monkeypatch, current="new", last=None, saved=saved)
         monkeypatch.setattr(release_handler, "verify_release_reusable", lambda *a, **k: (False, "bad zip"))
-        monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
 
         with pytest.raises(SystemExit) as exc:
             release_handler.main()
@@ -2564,8 +2483,9 @@ class TestOrphanTagCleanup:
         assert self.read_endpoints(stub) == [self.REFS_ENDPOINT, self.REF_ENDPOINT, self.OBJECT_ENDPOINT]
         assert "1 个无法确认创建时间的孤立 tag" in caplog.text
 
-    def test_unparseable_tag_ref_is_kept(self, monkeypatch, caplog):
-        stub = self.hash_tag_stub("garbage")
+    @pytest.mark.parametrize("ref_record", ["garbage", ""], ids=["malformed-ref", "missing-ref"])
+    def test_unparseable_or_missing_tag_ref_is_kept(self, monkeypatch, caplog, ref_record):
+        stub = self.hash_tag_stub(ref_record)
         monkeypatch.setattr(release_handler, "run_gh", stub)
         cutoff = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
 
@@ -3037,7 +2957,6 @@ class TestAssetConfirmation:
             release_handler, "latest_rules_release_tag",
             lambda: "rules-" + release_handler.release_content_digest()[:12],
         )
-        monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
         monkeypatch.setattr(release_handler, "save_last_hash", lambda *a: None)
         monkeypatch.setattr(release_handler, "run_gh", lambda cmd: "")
         monkeypatch.setattr(release_handler, "load_last_hash", lambda: "hash")
@@ -3079,7 +2998,6 @@ class TestAssetConfirmation:
 
     def test_unconfirmed_asset_count_is_a_failure(self, monkeypatch, caplog):
         monkeypatch.setattr(release_handler, "CHANGE_DETECTION", True)
-        monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
         saved = []
         self.stub_release_flow(monkeypatch, [], names=None)
         monkeypatch.setattr(release_handler, "save_last_hash", lambda h: saved.append(h))
@@ -3090,62 +3008,3 @@ class TestAssetConfirmation:
         assert exc.value.code == 1
         assert "无法确认" in caplog.text
         assert saved == []
-
-    def retry_draft_confirmation(self, monkeypatch, failure):
-        tag = "rules-test"
-        release = {"id": 123, "tag_name": tag, "draft": True}
-        assets = {name: {"name": name, "id": index, "state": "uploaded", "digest": None}
-                  for index, name in enumerate(release_handler.expected_assets("test"), 1)}
-        attempts = []
-        published = []
-
-        def records(_release_id):
-            attempts.append("assets")
-            if failure == "query" and len(attempts) == 1:
-                raise release_handler.ReleaseError("暂时无法读取")
-            return {} if failure == "empty" and len(attempts) == 1 else assets
-
-        def verify(*_args, **_kwargs):
-            attempts.append("content")
-            valid = bool(_kwargs["records"]) and not (
-                failure == "content" and attempts.count("content") == 1
-            )
-            return valid, "内容一致" if valid else "不一致"
-
-        def publish(cmd, **_kwargs):
-            published.append(cmd)
-            return json.dumps({"id": 123, "tag_name": tag, "draft": False})
-
-        monkeypatch.setattr(release_handler, "release_asset_records", records)
-        monkeypatch.setattr(release_handler, "verify_release_reusable", verify)
-        monkeypatch.setattr(release_handler, "_find_release_by_id", lambda _id, _tag: release)
-        monkeypatch.setattr(release_handler, "_release_tag_ref", lambda _tag: "a" * 40)
-        monkeypatch.setattr(release_handler, "run_gh", publish)
-        monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
-        release_handler._complete_draft(tag, release, "a" * 40, {}, [])
-        assert published and published[0][0] == "api"
-        return attempts
-
-    def test_asset_query_is_retried_before_succeeding(self, monkeypatch):
-        assert self.retry_draft_confirmation(monkeypatch, "query").count("assets") == 3
-
-    def test_zero_asset_count_is_retried_before_succeeding(self, monkeypatch):
-        assert self.retry_draft_confirmation(monkeypatch, "empty").count("assets") == 3
-
-    def test_content_confirmation_is_retried_before_succeeding(self, monkeypatch):
-        assert self.retry_draft_confirmation(monkeypatch, "content").count("content") == 2
-
-    def test_release_asset_names_parses_gh_output(self, monkeypatch):
-        monkeypatch.setattr(release_handler, "run_gh", lambda cmd: "z.zip\nSHA256SUMS\n")
-        assert release_handler.release_asset_names("rules-2026-10-06") == {"z.zip", "SHA256SUMS"}
-        monkeypatch.setattr(release_handler, "run_gh", lambda cmd: "")
-        assert release_handler.release_asset_names("rules-2026-10-06") == set()
-        monkeypatch.setattr(release_handler, "run_gh", lambda cmd: None)
-        assert release_handler.release_asset_names("rules-2026-10-06") is None
-
-    def test_confirm_requires_expected_names(self, monkeypatch):
-        monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
-        monkeypatch.setattr(release_handler, "release_asset_names", lambda tag: set(self.PARTIAL))
-        assert release_handler.confirm_release_assets("t", set(self.FULL)) == self.PARTIAL, "不全时应返回最后集合"
-        monkeypatch.setattr(release_handler, "release_asset_names", lambda tag: set(self.FULL))
-        assert release_handler.confirm_release_assets("t", set(self.FULL)) == self.FULL

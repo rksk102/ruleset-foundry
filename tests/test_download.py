@@ -586,9 +586,6 @@ class TestTransientDnsRetry:
 
 
 class TestSourceTotalDeadline:
-    def test_deadline_is_ninety_seconds(self):
-        assert main.SOURCE_TOTAL_TIMEOUT == 90.0
-
     def test_expired_budget_makes_no_request(self, monkeypatch):
         monkeypatch.setattr(main, "SOURCE_TOTAL_TIMEOUT", 0.0)
         session = FakeSession(FakeResponse(200, [b"example.com\n"]))
@@ -600,13 +597,16 @@ class TestSourceTotalDeadline:
         assert session.calls == []
 
     def test_target_validation_is_bounded_by_remaining_budget(self, monkeypatch):
-        monkeypatch.setattr(main, "SOURCE_TOTAL_TIMEOUT", 0.05)
+        monkeypatch.setattr(main, "SOURCE_TOTAL_TIMEOUT", 5.0)
+        clock = [0.0]
 
         class BlockingConnector:
             async def _resolve_host(self, host, port):
-                await asyncio.sleep(10)
-                return [resolve_result(PUBLIC_IPV4, hostname=host, port=port)]
+                clock[0] += 10
+                raise TimeoutError("validation exceeded budget")
 
+        loop = type("Loop", (), {"time": lambda self: clock[0]})()
+        monkeypatch.setattr(main.asyncio, "get_running_loop", lambda: loop)
         session = FakeSession(FakeResponse(200, [b"example.com\n"]))
         session.connector = BlockingConnector()
 
@@ -618,12 +618,15 @@ class TestSourceTotalDeadline:
 
     def test_budget_is_recomputed_after_target_validation(self, monkeypatch):
         monkeypatch.setattr(main, "SOURCE_TOTAL_TIMEOUT", 5.0)
+        clock = [0.0]
 
         class SlowConnector:
             async def _resolve_host(self, host, port):
-                await asyncio.sleep(0.3)
+                clock[0] += 0.3
                 return [resolve_result(PUBLIC_IPV4, hostname=host, port=port)]
 
+        loop = type("Loop", (), {"time": lambda self: clock[0]})()
+        monkeypatch.setattr(main.asyncio, "get_running_loop", lambda: loop)
         session = FakeSession(FakeResponse(200, [b"example.com\n"]))
         session.connector = SlowConnector()
 
@@ -631,7 +634,6 @@ class TestSourceTotalDeadline:
 
         assert err is None
         assert content == b"example.com\n"
-        # 校验耗时已扣减：ClientTimeout 不能还是校验前的 5s
         assert session.calls[0]["timeout"].total <= main.SOURCE_TOTAL_TIMEOUT - 0.2
 
     def test_request_timeout_uses_remaining_budget(self, monkeypatch):

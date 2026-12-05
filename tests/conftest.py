@@ -1,7 +1,9 @@
+import asyncio
 import logging
 import os
 import shutil
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -11,6 +13,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import config_loader
 import logger
+
+
+@pytest.fixture(autouse=True)
+def _no_real_sleep(monkeypatch):
+    """测试不等待真实时间；需要观察退避的用例自行记录或推进替身时钟。"""
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+
+    async def _async_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _async_sleep)
 
 
 @pytest.fixture(autouse=True)
