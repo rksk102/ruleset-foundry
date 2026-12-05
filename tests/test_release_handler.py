@@ -561,6 +561,9 @@ class TestProcessReleasePlanningProducts:
             return real_sha256(path)
 
         monkeypatch.setattr(release_handler, "file_sha256", record)
+        return reads
+
+    def product_reads(self, reads):
         return [path for path in reads if str(path).startswith(("merged-rules/", "merged-rules-mrs/"))]
 
     def test_published_release_latest_check_does_not_rehash_products(self, release_state, monkeypatch):
@@ -574,7 +577,7 @@ class TestProcessReleasePlanningProducts:
         )
 
         assert state.latest == state.tag
-        assert product_reads == []
+        assert self.product_reads(product_reads) == []
 
     def test_new_release_reuses_captured_hashes_for_sums_and_confirmation(self, release_state, monkeypatch):
         state = release_state
@@ -587,7 +590,7 @@ class TestProcessReleasePlanningProducts:
 
         assert state.release["draft"] is False
         assert state.latest == state.tag
-        assert product_reads == []
+        assert self.product_reads(product_reads) == []
 
     def test_product_change_before_latest_check_blocks_latest_switch(self, release_state, monkeypatch):
         state = release_state
