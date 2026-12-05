@@ -100,8 +100,8 @@ jobs:
               args+=(--head-sha "$HEAD_SHA")
             fi
             if [ "${{ github.event_name }}" = "workflow_run" ]; then
-              # CI 完成时 mergeable 与检查传播可能尚未就绪，只在本次事件内有界重评
-              args+=(--wait-attempts 12 --wait-delay 20)
+              # 总预算包含 API 耗时，必须小于 job 超时；次数只限制重评频率。
+              args+=(--wait-attempts 12 --wait-delay 20 --wait-budget 240)
             fi
             if [ -n "${PR_NUMBER:-}" ]; then
               args+=(--pr-number "$PR_NUMBER")

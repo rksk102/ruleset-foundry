@@ -532,7 +532,8 @@ def test_dependency_merge_step_rejects_workflow_run_empty_head_sha(work_dir):
 def test_dependency_merge_workflow_run_retries_temporary_wait_inside_event(work_dir):
     result, log = _run_dependency_merge_step(work_dir, "40", "")
     assert result.returncode == 0, result.stderr
-    assert "--wait-attempts 12 --wait-delay 20" in log
+    assert "--wait-attempts 12 --wait-delay 20 --wait-budget 240" in log
+    assert load_workflow("dependency-merge.yml")["jobs"]["merge"]["timeout-minutes"] * 60 > 240
 
 
 def test_dependency_merge_manual_single_pr_has_no_retry(work_dir):
@@ -540,6 +541,7 @@ def test_dependency_merge_manual_single_pr_has_no_retry(work_dir):
     assert result.returncode == 0, result.stderr
     assert "--pr-number 40" in log
     assert "--wait-attempts" not in log
+    assert "--wait-budget" not in log
 
 
 def test_dependency_merge_manual_reconcile_passes_arguments(work_dir):
