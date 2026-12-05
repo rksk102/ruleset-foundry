@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Dependabot PR 直接合并（不使用 Dependabot 原生 auto-merge）。
+"""Dependabot 与受控内部 PR 的原生 auto-merge 登记。
 
 判定与执行边界：
 
-- 只读查询使用 ``gh pr view`` / ``gh pr list`` / ``gh api``，合并使用
-  ``gh pr merge --merge --match-head-commit <sha>``，绝不使用 ``--auto`` / ``--admin``；
+- 只读查询使用 ``gh pr view`` / ``gh pr list`` / ``gh api``，登记使用
+  ``gh pr merge --auto --merge --match-head-commit <sha>``，绝不使用 ``--admin``；
 - 所有 gh 调用都经过可替换 runner，测试注入假 runner，不访问网络；
 - ``statusCheckRollup`` 用于观察状态；必需 CI 另经 REST 核验 Actions App、精确 PR/head 与同一 CI attempt，
   ``--match-head-commit`` 负责兜底读取与合并之间的 head 漂移；
-- 已 MERGED 视为幂等成功，不再合并/评论；合并后回读确认 MERGED，评论失败只告警。
+- 已 MERGED 或本 App 已登记同一合并策略视为幂等成功；登记后回读确认 MERGED 或有效请求。
 - 单次事件只评估一次；等待、阻塞或错误均返回，不做睡眠重评或定时补扫。
 
 退出码：0 = merge/wait/block；1 = 配置、API 或合并错误（reconcile 中单个 PR 出错
@@ -38,9 +38,13 @@ DEFAULT_CONFIG_PATH = ".github/dependency-merge.yml"
 LIST_LIMIT = 100
 SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
 BRANCH_RE = re.compile(r"^dependabot/[^/]+(/[^/]+)+$")
+AUTOMATION_BRANCH_RE = re.compile(r"^automation/[a-z0-9][a-z0-9/-]{0,200}$")
+AUTOMATION_GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,50}$")
+AUTOMATION_PATH_RE = re.compile(r"^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$")
 REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 COMMENT_MARKER = "<!-- ruleset-deps-merger:head-sha={sha} -->"
 BOT_NAME = "ruleset-deps-merger"
+BOT_ACTOR = f"{BOT_NAME}[bot]"
 MERGE_KIND = "merge"
 WAIT_KIND = "wait"
 BLOCK_KIND = "block"
@@ -82,7 +86,7 @@ IGNORED_AI_CHECKS = frozenset(
 CHECK_SEVERITY = {"success": 0, "neutral": 1, "skipped": 2, "pending": 3, "failure": 4}
 GITHUB_ACTIONS_APP_ID = 15368
 CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
-DECISION_LABELS = {MERGE_KIND: "合并", WAIT_KIND: "等待", BLOCK_KIND: "阻塞", ERROR_KIND: "错误"}
+DECISION_LABELS = {MERGE_KIND: "自动合并", WAIT_KIND: "等待", BLOCK_KIND: "阻塞", ERROR_KIND: "错误"}
 
 
 class GhError(RuntimeError):
@@ -111,10 +115,19 @@ class OptionalCheck:
 
 
 @dataclass(frozen=True)
+class AutomationPolicy:
+    head_branch: str
+    group: str
+    allowed_paths: frozenset[str]
+
+
+@dataclass(frozen=True)
 class MergeConfig:
     repository: str
     base_branch: str
     allowed_authors: frozenset[str]
+    automation_actor: str
+    automation_prs: tuple[AutomationPolicy, ...]
     allowed_groups: tuple[str, ...]
     required_checks: tuple[str, ...]
     optional_checks: tuple[OptionalCheck, ...]
@@ -135,6 +148,7 @@ class Decision:
     checks: dict[str, str] = field(default_factory=dict)
     already_merged: bool = False
     merged: bool = False
+    auto_merge_enabled: bool = False
     head_branch: str = ""
     base_branch: str = ""
     group: str = ""
@@ -192,6 +206,35 @@ def _optional_checks(raw):
     return tuple(checks)
 
 
+def _automation_prs(raw):
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise MergeConfigError("配置项 automation_prs 必须是列表")
+    policies = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise MergeConfigError("automation_prs 每一项必须是映射")
+        head_branch = _config_str(item, "head_branch")
+        group = _config_str(item, "group")
+        paths = _config_str_list(item, "allowed_paths")
+        if not AUTOMATION_BRANCH_RE.fullmatch(head_branch) or ".." in head_branch or "//" in head_branch:
+            raise MergeConfigError("automation_prs.head_branch 格式无效")
+        if not AUTOMATION_GROUP_RE.fullmatch(group):
+            raise MergeConfigError("automation_prs.group 格式无效")
+        if any(
+            not AUTOMATION_PATH_RE.fullmatch(path) or any(part in (".", "..", ".git") for part in path.split("/"))
+            for path in paths
+        ):
+            raise MergeConfigError("automation_prs.allowed_paths 包含不安全路径")
+        policies.append(AutomationPolicy(head_branch, group, frozenset(paths)))
+    if len({policy.head_branch for policy in policies}) != len(policies):
+        raise MergeConfigError("automation_prs.head_branch 存在重复值")
+    if len({policy.group for policy in policies}) != len(policies):
+        raise MergeConfigError("automation_prs.group 存在重复值")
+    return tuple(policies)
+
+
 def parse_config(data):
     """校验并规范化配置映射；未知键忽略，缺失/类型错误全部拒绝。"""
     if not isinstance(data, dict):
@@ -203,6 +246,8 @@ def parse_config(data):
         repository=repository,
         base_branch=_config_str(data, "base_branch"),
         allowed_authors=frozenset(_config_str_list(data, "allowed_authors")),
+        automation_actor=_config_str(data, "automation_actor"),
+        automation_prs=_automation_prs(data.get("automation_prs")),
         allowed_groups=_config_str_list(data, "allowed_groups"),
         required_checks=_config_str_list(data, "required_checks"),
         optional_checks=_optional_checks(data.get("optional_checks")),
@@ -298,6 +343,7 @@ class Gh:
                 str(number),
                 "--repo",
                 self.repository,
+                "--auto",
                 "--merge",
                 "--match-head-commit",
                 sha,
@@ -308,6 +354,10 @@ class Gh:
         data = self._json(["pr", "view", str(number), "--repo", self.repository, "--json", "comments"])
         comments = data.get("comments") if isinstance(data, dict) else None
         return [str(item.get("body") or "") for item in comments or [] if isinstance(item, dict)]
+
+    def changed_files(self, number):
+        raw = self._run(["pr", "diff", str(number), "--repo", self.repository, "--name-only"])
+        return tuple(line.strip() for line in raw.splitlines() if line.strip())
 
     def trusted_check_runs(self, head_sha):
         data = self._json(
@@ -593,7 +643,7 @@ def _trusted_ci_run(gh, rollup, config, pr):
     return run_id, ""
 
 
-def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None):
+def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None, load_changed_files=None):
     if not isinstance(pr, dict):
         raise GhError("gh 返回的 PR 数据不是对象")
     number = pr.get("number")
@@ -616,10 +666,6 @@ def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None):
     if state != "OPEN":
         return decide(BLOCK_KIND, f"PR 状态为 {state}，非 OPEN")
 
-    author = (pr.get("author") or {}).get("login")
-    if author not in config.allowed_authors:
-        return decide(BLOCK_KIND, f"作者 {author} 不在允许列表")
-
     base = pr.get("baseRefName")
     if base != config.base_branch:
         return decide(BLOCK_KIND, f"base 分支 {base} 不是 {config.base_branch}")
@@ -631,29 +677,49 @@ def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None):
     if not same_repo:
         return decide(BLOCK_KIND, repo_reason)
 
-    if pr.get("autoMergeRequest") is not None:
-        return decide(BLOCK_KIND, "已存在原生 auto-merge 请求，拒绝重复自动合并")
+    auto_merge = pr.get("autoMergeRequest")
+    own_auto_merge = False
+    if auto_merge is not None:
+        if not isinstance(auto_merge, dict):
+            return decide(BLOCK_KIND, "原生 auto-merge 请求格式无效")
+        enabled_by = auto_merge.get("enabledBy")
+        actor = enabled_by.get("login") if isinstance(enabled_by, dict) else None
+        if actor != BOT_ACTOR or auto_merge.get("mergeMethod") != "MERGE":
+            return decide(BLOCK_KIND, "已存在其他来源或合并策略的原生 auto-merge 请求，拒绝接管")
+        own_auto_merge = True
 
     if pr.get("reviewDecision") == "CHANGES_REQUESTED":
         return decide(BLOCK_KIND, "审查状态为 CHANGES_REQUESTED")
 
     branch = pr.get("headRefName")
-    group, branch_reason = allowed_group(branch, config.allowed_groups)
-    if group is None:
-        return decide(BLOCK_KIND, branch_reason)
+    automation = next((policy for policy in config.automation_prs if policy.head_branch == branch), None)
+    author = (pr.get("author") or {}).get("login")
+    if automation is None:
+        if author not in config.allowed_authors:
+            return decide(BLOCK_KIND, f"作者 {author} 不在允许列表")
+        group, branch_reason = allowed_group(branch, config.allowed_groups)
+        if group is None:
+            return decide(BLOCK_KIND, branch_reason)
+    else:
+        if author != config.automation_actor:
+            return decide(BLOCK_KIND, f"自动化 PR 作者 {author} 不是 {config.automation_actor}")
+        group = automation.group
 
     if not isinstance(head_sha, str) or not SHA_RE.fullmatch(head_sha):
         return decide(BLOCK_KIND, f"无法确认有效 head SHA（{head_sha!r}），拒绝无绑定合并")
     if expected_sha is not None and head_sha != expected_sha:
         return decide(BLOCK_KIND, f"head SHA 已变化: 期望 {expected_sha}，当前 {head_sha}")
 
+    if automation is not None:
+        changed_files = load_changed_files() if load_changed_files is not None else ()
+        if not changed_files or any(path not in automation.allowed_paths for path in changed_files):
+            return decide(BLOCK_KIND, f"自动化 PR 文件超出 {automation.head_branch} 的白名单")
+
     mergeable = pr.get("mergeable")
     if mergeable == "CONFLICTING":
         return decide(BLOCK_KIND, "mergeable=CONFLICTING，存在冲突")
-    if mergeable != "MERGEABLE":
-        if mergeable == "UNKNOWN":
-            return decide(WAIT_KIND, "mergeable=UNKNOWN，等待 GitHub 计算合并状态")
-        return decide(WAIT_KIND, f"mergeable={mergeable}，暂不能直接合并")
+    if mergeable not in ("MERGEABLE", "UNKNOWN"):
+        return decide(WAIT_KIND, f"mergeable={mergeable}，暂不能登记自动合并")
 
     rollup, source_reason = load_checks() if load_checks is not None else ((), "")
     verified_states = rollup_states(rollup, config)
@@ -662,17 +728,45 @@ def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None):
         return decide(check_kind, check_reason)
     if source_reason:
         return decide(WAIT_KIND, source_reason)
+    if own_auto_merge:
+        return decide(
+            MERGE_KIND, f"本 App 已为 head {head_sha} 登记原生 auto-merge，等待 GitHub 合并",
+            head_branch=branch, base_branch=config.base_branch, group=group,
+            auto_merge_enabled=True,
+        )
     return decide(
         MERGE_KIND, f"满足合并条件（分支 {branch}，分组 {group}，head {head_sha}）",
         head_branch=branch, base_branch=config.base_branch, group=group,
     )
 
 
+def _confirmed_auto_merge(fresh, head_sha):
+    if not isinstance(fresh, dict) or fresh.get("state") != "OPEN" or fresh.get("headRefOid") != head_sha:
+        return False
+    request = fresh.get("autoMergeRequest")
+    if not isinstance(request, dict) or request.get("mergeMethod") != "MERGE":
+        return False
+    enabled_by = request.get("enabledBy")
+    return isinstance(enabled_by, dict) and enabled_by.get("login") == BOT_ACTOR
+
+
 def merge_and_confirm(gh, decision):
-    gh.merge_pr(decision.pr_number, decision.head_sha)
-    fresh = gh.view_pr(decision.pr_number)
+    try:
+        gh.merge_pr(decision.pr_number, decision.head_sha)
+    except GhError:
+        fresh = gh.view_pr(decision.pr_number)
+        if fresh.get("state") != "MERGED" and not _confirmed_auto_merge(fresh, decision.head_sha):
+            raise
+    else:
+        fresh = gh.view_pr(decision.pr_number)
     if fresh.get("state") != "MERGED":
-        raise GhError(f"PR #{decision.pr_number} 合并后状态为 {fresh.get('state')}，未能确认 MERGED")
+        if not _confirmed_auto_merge(fresh, decision.head_sha):
+            raise GhError(f"PR #{decision.pr_number} 登记后未确认 MERGED 或本 App 的 auto-merge 请求")
+        decision.auto_merge_enabled = True
+        decision.reason = "已登记原生 auto-merge，等待 GitHub 完成合并"
+        return
+    if fresh.get("headRefOid") != decision.head_sha:
+        raise GhError(f"PR #{decision.pr_number} 合并后的 HEAD 无法确认")
     decision.merged = True
 
 
@@ -686,7 +780,7 @@ def comment_merged(gh, decision):
         body = f"""{marker}
 ### {BOT_NAME} 已合并
 
-`{decision.base_branch}` 的必需检查已通过，依赖分组 `{decision.group}` 已按提交 `{decision.head_sha[:12]}` 合并。
+`{decision.base_branch}` 的必需检查已通过，更新分组 `{decision.group}` 已按提交 `{decision.head_sha[:12]}` 合并。
 """
         gh.comment_pr(decision.pr_number, body)
     except GhError as exc:
@@ -706,9 +800,10 @@ def _load_verified_checks(gh, config, pr):
 
 def process_pr(gh, config, pr, expected_sha=None, dry_run=False):
     decision = evaluate_pr(
-        pr, config, expected_sha=expected_sha, load_checks=lambda: _load_verified_checks(gh, config, pr)
+        pr, config, expected_sha=expected_sha, load_checks=lambda: _load_verified_checks(gh, config, pr),
+        load_changed_files=lambda: gh.changed_files(pr.get("number")),
     )
-    if decision.kind != MERGE_KIND or decision.already_merged:
+    if decision.kind != MERGE_KIND or decision.already_merged or decision.auto_merge_enabled:
         return decision
     if dry_run:
         decision.reason = f"{decision.reason}；dry-run 不执行合并/评论"
@@ -717,7 +812,8 @@ def process_pr(gh, config, pr, expected_sha=None, dry_run=False):
         merge_and_confirm(gh, decision)
     except GhError as exc:
         raise GhError(f"PR #{decision.pr_number} head={decision.head_sha}: {exc}") from exc
-    comment_merged(gh, decision)
+    if decision.merged:
+        comment_merged(gh, decision)
     return decision
 
 
@@ -771,6 +867,8 @@ def report_decision(decision):
         info(f"  检查 {name}: {decision.checks[name]}")
     if decision.merged:
         success(f"PR {number} 合并后已确认 MERGED（head={decision.head_sha}）")
+    elif decision.auto_merge_enabled:
+        success(f"PR {number} 已确认原生 auto-merge 登记（head={decision.head_sha}）")
 
 
 def _md_cell(value):
@@ -783,7 +881,7 @@ def append_step_summary(decisions):
     if not path:
         return
     lines = [
-        "## Dependabot 自动合并评估",
+        "## 自动化 PR 合并评估",
         "",
         "| PR | Head SHA | 决策 | 原因 |",
         "| --- | --- | --- | --- |",
@@ -810,7 +908,7 @@ def _parse_bool(value):
 
 
 def _parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="按配置判定并直接合并 Dependabot PR")
+    parser = argparse.ArgumentParser(description="按配置为 Dependabot 与受控内部 PR 登记原生 auto-merge")
     parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="合并配置路径")
     targets = parser.add_mutually_exclusive_group(required=True)
     targets.add_argument("--pr-number", type=int, help="只评估指定 PR 编号")

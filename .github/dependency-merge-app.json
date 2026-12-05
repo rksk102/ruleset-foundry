@@ -2,7 +2,7 @@
   "name": "ruleset-deps-merger",
   "url": "https://github.com/rksk102/ruleset-foundry",
   "redirect_url": "https://github.com/rksk102/ruleset-foundry",
-  "description": "Merge Dependabot updates after repository policy and successful CI verification.",
+  "description": "Create trusted automation PRs and merge verified updates with native auto-merge.",
   "public": false,
   "default_events": [],
   "default_permissions": {
