@@ -529,6 +529,19 @@ def test_dependency_merge_step_rejects_workflow_run_empty_head_sha(work_dir):
     assert "workflow_run.head_sha 为空" in result.stdout
 
 
+def test_dependency_merge_workflow_run_retries_temporary_wait_inside_event(work_dir):
+    result, log = _run_dependency_merge_step(work_dir, "40", "")
+    assert result.returncode == 0, result.stderr
+    assert "--wait-attempts 12 --wait-delay 20" in log
+
+
+def test_dependency_merge_manual_single_pr_has_no_retry(work_dir):
+    result, log = _run_dependency_merge_step(work_dir, "40", "", event_name="workflow_dispatch", head_sha="")
+    assert result.returncode == 0, result.stderr
+    assert "--pr-number 40" in log
+    assert "--wait-attempts" not in log
+
+
 def test_dependency_merge_manual_reconcile_passes_arguments(work_dir):
     result, log = _run_dependency_merge_step(
         work_dir,
@@ -544,6 +557,7 @@ def test_dependency_merge_manual_reconcile_passes_arguments(work_dir):
     assert "--reconcile" in log
     assert "--dry-run true" in log
     assert "--head-sha" not in log
+    assert "--wait-attempts" not in log
 
 
 def test_dependency_merge_step_rejects_reconcile_head_sha(work_dir):

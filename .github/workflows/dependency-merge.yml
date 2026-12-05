@@ -99,6 +99,10 @@ jobs:
             if [ -n "${HEAD_SHA:-}" ]; then
               args+=(--head-sha "$HEAD_SHA")
             fi
+            if [ "${{ github.event_name }}" = "workflow_run" ]; then
+              # CI 完成时 mergeable 与检查传播可能尚未就绪，只在本次事件内有界重评
+              args+=(--wait-attempts 12 --wait-delay 20)
+            fi
             if [ -n "${PR_NUMBER:-}" ]; then
               args+=(--pr-number "$PR_NUMBER")
             elif [ -n "${HEAD_BRANCH:-}" ]; then

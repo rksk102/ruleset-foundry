@@ -9,6 +9,8 @@
 - ``statusCheckRollup`` 用于观察状态；必需 CI 另经 REST 核验 Actions App、精确 PR/head 与同一 CI attempt，
   ``--match-head-commit`` 负责兜底读取与合并之间的 head 漂移；
 - 已 MERGED 视为幂等成功，不再合并/评论；合并后回读确认 MERGED，评论失败只告警。
+- 暂时性等待（mergeable 计算、检查传播）只在本次事件内按 ``--wait-attempts`` 有界重评，
+  不使用定时补扫；确定性 block/error 不重试。
 
 退出码：0 = merge/wait/block；1 = 配置、API 或合并错误（reconcile 中单个 PR 出错
 会继续处理其余 PR，最后仍以 1 退出）。
@@ -20,6 +22,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -34,6 +37,8 @@ from logger import error, gh_error, info, success, warning
 
 GH_TIMEOUT = 120
 DEFAULT_CONFIG_PATH = ".github/dependency-merge.yml"
+DEFAULT_WAIT_DELAY = 20.0
+MAX_WAIT_ATTEMPTS = 30
 LIST_LIMIT = 100
 SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
 BRANCH_RE = re.compile(r"^dependabot/[^/]+(/[^/]+)+$")
@@ -720,19 +725,36 @@ def process_pr(gh, config, pr, expected_sha=None, dry_run=False):
     return decision
 
 
-def run_single(gh, config, pr_number=None, head_branch=None, head_sha=None, dry_run=False):
+def _locate_pr(gh, pr_number, head_branch, head_sha):
     if pr_number is not None:
-        pr = gh.view_pr(pr_number)
-    elif head_branch:
-        prs = gh.list_open_prs(head=head_branch)
-        if not prs and head_sha and SHA_RE.fullmatch(head_sha):
-            return Decision(BLOCK_KIND, f"分支 {head_branch} 没有开放 PR，跳过该事件", head_sha=head_sha)
-        if len(prs) != 1:
-            raise GhError(f"按 head 分支 {head_branch} 找到 {len(prs)} 个开放 PR，无法唯一确定")
-        pr = prs[0]
-    else:
+        return gh.view_pr(pr_number)
+    prs = gh.list_open_prs(head=head_branch)
+    if not prs and head_sha and SHA_RE.fullmatch(head_sha):
+        return Decision(BLOCK_KIND, f"分支 {head_branch} 没有开放 PR，跳过该事件", head_sha=head_sha)
+    if len(prs) != 1:
+        raise GhError(f"按 head 分支 {head_branch} 找到 {len(prs)} 个开放 PR，无法唯一确定")
+    return prs[0]
+
+
+def run_single(
+    gh, config, pr_number=None, head_branch=None, head_sha=None, dry_run=False,
+    wait_attempts=0, wait_delay=DEFAULT_WAIT_DELAY,
+):
+    if pr_number is None and not head_branch:
         raise GhError("必须提供 PR 编号或 head 分支")
-    return process_pr(gh, config, pr, expected_sha=head_sha, dry_run=dry_run)
+    for attempt in range(wait_attempts + 1):
+        pr = _locate_pr(gh, pr_number, head_branch, head_sha)
+        if isinstance(pr, Decision):
+            return pr
+        decision = process_pr(gh, config, pr, expected_sha=head_sha, dry_run=dry_run)
+        if decision.kind != WAIT_KIND or attempt >= wait_attempts:
+            return decision
+        # mergeable 计算与 check-run 传播是暂时的；只在本次事件内有界重评，不新增定时触发。
+        info(
+            f"PR #{decision.pr_number} 暂时等待，{wait_delay:g}s 后重新评估"
+            f"（剩余 {wait_attempts - attempt} 次）: {decision.reason}"
+        )
+        time.sleep(wait_delay)
 
 
 def run_reconcile(gh, config, dry_run=False):
@@ -812,6 +834,20 @@ def _parse_args(argv=None):
     targets.add_argument("--reconcile", action="store_true", help="扫描所有开放 PR 并逐个评估")
     parser.add_argument("--head-sha", help="期望的 head SHA；workflow_run 调用方必须提供")
     parser.add_argument(
+        "--wait-attempts",
+        type=int,
+        default=0,
+        metavar="N",
+        help=f"等待判定的额外重评次数（0-{MAX_WAIT_ATTEMPTS}），仅用于单个 PR",
+    )
+    parser.add_argument(
+        "--wait-delay",
+        type=float,
+        default=DEFAULT_WAIT_DELAY,
+        metavar="SECONDS",
+        help="两次重评之间的间隔秒数",
+    )
+    parser.add_argument(
         "--dry-run",
         type=_parse_bool,
         default=False,
@@ -822,6 +858,12 @@ def _parse_args(argv=None):
     args.head_sha = args.head_sha or None
     if args.reconcile and args.head_sha:
         parser.error("--reconcile 不能与 --head-sha 同时使用")
+    if args.reconcile and args.wait_attempts:
+        parser.error("--reconcile 不能与 --wait-attempts 同时使用")
+    if not 0 <= args.wait_attempts <= MAX_WAIT_ATTEMPTS:
+        parser.error(f"--wait-attempts 必须在 0-{MAX_WAIT_ATTEMPTS} 之间")
+    if not args.wait_delay >= 0:
+        parser.error("--wait-delay 必须是非负秒数")
     if args.head_sha and not SHA_RE.fullmatch(args.head_sha):
         parser.error("--head-sha 必须是 40-64 位小写十六进制提交 SHA")
     return args
@@ -850,6 +892,8 @@ def main(argv=None, runner=None):
                     head_branch=args.head_branch,
                     head_sha=args.head_sha,
                     dry_run=args.dry_run,
+                    wait_attempts=args.wait_attempts,
+                    wait_delay=args.wait_delay,
                 )
             ]
     except GhError as exc:

@@ -1061,3 +1061,61 @@ def test_main_appends_step_summary_without_secrets(work_dir, monkeypatch):
     assert SHA in text
     assert "合并" in text
     assert "super-secret-token" not in text
+
+
+def test_temporary_mergeable_wait_is_re_evaluated_then_merges(monkeypatch):
+    pr = make_pr(mergeable="UNKNOWN")
+    fake = FakeGh([pr])
+    gh = dm.Gh(REPO, runner=fake)
+    sleeps = []
+
+    def settle(seconds):
+        sleeps.append(seconds)
+        fake.prs[pr["number"]]["mergeable"] = "MERGEABLE"
+
+    monkeypatch.setattr(dm.time, "sleep", settle)
+
+    decision = dm.run_single(gh, CONFIG, pr_number=pr["number"], dry_run=False, wait_attempts=3, wait_delay=20)
+
+    assert decision.kind == dm.MERGE_KIND and decision.merged
+    assert sleeps == [20]
+    assert len(merge_calls(fake)) == 1
+
+
+def test_persistent_wait_exhausts_budget_without_writes(monkeypatch):
+    pr = make_pr(mergeable="UNKNOWN")
+    fake = FakeGh([pr])
+    gh = dm.Gh(REPO, runner=fake)
+    sleeps = []
+    monkeypatch.setattr(dm.time, "sleep", sleeps.append)
+
+    decision = dm.run_single(gh, CONFIG, pr_number=pr["number"], dry_run=False, wait_attempts=2, wait_delay=20)
+
+    assert decision.kind == dm.WAIT_KIND
+    assert sleeps == [20, 20]
+    assert merge_calls(fake) == []
+    assert comment_calls(fake) == []
+
+
+def test_block_decision_is_not_retried(monkeypatch):
+    pr = make_pr(author={"login": "someone-else"})
+    fake = FakeGh([pr])
+    gh = dm.Gh(REPO, runner=fake)
+    sleeps = []
+    monkeypatch.setattr(dm.time, "sleep", sleeps.append)
+
+    decision = dm.run_single(gh, CONFIG, pr_number=pr["number"], dry_run=False, wait_attempts=3, wait_delay=20)
+
+    assert decision.kind == dm.BLOCK_KIND
+    assert sleeps == []
+    assert len([call for call in fake.calls if call[:2] == ["pr", "view"]]) == 1
+
+
+def test_wait_arguments_reject_reconcile_and_out_of_range_values():
+    with pytest.raises(SystemExit):
+        dm._parse_args(["--reconcile", "--wait-attempts", "2"])
+    with pytest.raises(SystemExit):
+        dm._parse_args(["--pr-number", "40", "--wait-attempts", str(dm.MAX_WAIT_ATTEMPTS + 1)])
+    with pytest.raises(SystemExit):
+        dm._parse_args(["--pr-number", "40", "--wait-delay", "-1"])
+    assert dm._parse_args(["--pr-number", "40"]).wait_attempts == 0
