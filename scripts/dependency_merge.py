@@ -9,6 +9,8 @@
 - ``statusCheckRollup`` 用于观察状态；必需 CI 另经 REST 核验 Actions App、精确 PR/head 与同一 CI attempt，
   ``--match-head-commit`` 负责兜底读取与合并之间的 head 漂移；
 - 已 MERGED 或本 App 已登记同一合并策略视为幂等成功；登记后回读确认 MERGED 或有效请求。
+- 阻塞或等待时撤销本 App 已登记的原生 auto-merge 请求，避免策略失效后 GitHub 仍执行合并；
+  内部自动化 PR 的文件白名单基于捕获的 base/head 提交比较，不信任按 PR 编号读取的浮动差异。
 - 单次事件只评估一次；等待、阻塞或错误均返回，不做睡眠重评或定时补扫。
 
 退出码：0 = merge/wait/block；1 = 配置、API 或合并错误（reconcile 中单个 PR 出错
@@ -60,6 +62,7 @@ PR_VIEW_FIELDS = (
     "headRepositoryOwner",
     "headRefName",
     "headRefOid",
+    "baseRefOid",
     "autoMergeRequest",
     "mergeable",
     "reviewDecision",
@@ -242,12 +245,17 @@ def parse_config(data):
     repository = _config_str(data, "repository")
     if not REPOSITORY_RE.fullmatch(repository):
         raise MergeConfigError(f"repository 必须是 owner/repo 形式: {repository}")
+    automation_prs = _automation_prs(data.get("automation_prs"))
+    if automation_prs or data.get("automation_actor") is not None:
+        automation_actor = _config_str(data, "automation_actor")
+    else:
+        automation_actor = ""
     return MergeConfig(
         repository=repository,
         base_branch=_config_str(data, "base_branch"),
         allowed_authors=frozenset(_config_str_list(data, "allowed_authors")),
-        automation_actor=_config_str(data, "automation_actor"),
-        automation_prs=_automation_prs(data.get("automation_prs")),
+        automation_actor=automation_actor,
+        automation_prs=automation_prs,
         allowed_groups=_config_str_list(data, "allowed_groups"),
         required_checks=_config_str_list(data, "required_checks"),
         optional_checks=_optional_checks(data.get("optional_checks")),
@@ -355,9 +363,49 @@ class Gh:
         comments = data.get("comments") if isinstance(data, dict) else None
         return [str(item.get("body") or "") for item in comments or [] if isinstance(item, dict)]
 
-    def changed_files(self, number):
-        raw = self._run(["pr", "diff", str(number), "--repo", self.repository, "--name-only"])
-        return tuple(line.strip() for line in raw.splitlines() if line.strip())
+    def disable_auto_merge(self, number):
+        self._run(["pr", "merge", str(number), "--repo", self.repository, "--disable-auto"])
+
+    def changed_files(self, base_sha, head_sha):
+        if not (
+            isinstance(base_sha, str) and SHA_RE.fullmatch(base_sha)
+            and isinstance(head_sha, str) and SHA_RE.fullmatch(head_sha)
+        ):
+            raise GhError("文件白名单比较必须绑定完整的 base/head 提交 SHA")
+        pages = self._json(
+            [
+                "api",
+                f"repos/{self.repository}/compare/{base_sha}...{head_sha}",
+                "--method",
+                "GET",
+                "-f",
+                "per_page=100",
+                "--paginate",
+                "--slurp",
+            ]
+        )
+        if not isinstance(pages, list) or not pages:
+            raise GhError("compare API 分页输出不是非空页列表")
+        files = []
+        for page in pages:
+            if not isinstance(page, dict):
+                raise GhError("compare API 分页输出不是对象")
+            base_commit = page.get("base_commit")
+            merge_base = page.get("merge_base_commit")
+            if (
+                not isinstance(base_commit, dict) or base_commit.get("sha") != base_sha
+                or not isinstance(merge_base, dict) or merge_base.get("sha") != base_sha
+            ):
+                raise GhError("compare 基线与捕获的 base 提交不一致，head 未基于已核验的 base")
+            entries = page.get("files")
+            if not isinstance(entries, list):
+                raise GhError("compare API 分页输出缺少 files 列表")
+            for entry in entries:
+                name = entry.get("filename") if isinstance(entry, dict) else None
+                if not isinstance(name, str) or not name.strip():
+                    raise GhError("compare API 文件条目缺少有效 filename")
+                files.append(name.strip())
+        return tuple(files)
 
     def trusted_check_runs(self, head_sha):
         data = self._json(
@@ -801,8 +849,17 @@ def _load_verified_checks(gh, config, pr):
 def process_pr(gh, config, pr, expected_sha=None, dry_run=False):
     decision = evaluate_pr(
         pr, config, expected_sha=expected_sha, load_checks=lambda: _load_verified_checks(gh, config, pr),
-        load_changed_files=lambda: gh.changed_files(pr.get("number")),
+        load_changed_files=lambda: gh.changed_files(pr.get("baseRefOid"), pr.get("headRefOid")),
     )
+    if decision.kind in (BLOCK_KIND, WAIT_KIND) and _confirmed_auto_merge(pr, decision.head_sha) and not dry_run:
+        try:
+            gh.disable_auto_merge(decision.pr_number)
+        except GhError as exc:
+            raise GhError(
+                f"PR #{decision.pr_number} 策略判定为{DECISION_LABELS[decision.kind]}，"
+                f"但撤销本 App 的 auto-merge 请求失败: {exc}"
+            ) from exc
+        decision.reason += "；已撤销本 App 的原生 auto-merge 请求"
     if decision.kind != MERGE_KIND or decision.already_merged or decision.auto_merge_enabled:
         return decision
     if dry_run:

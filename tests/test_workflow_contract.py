@@ -1180,10 +1180,23 @@ def test_main_state_changes_use_app_backed_auto_merge_prs_with_open_pr_guards():
         assert f"--path {allowed_path}" in script
         assert "refs/heads/${REF_NAME}" not in script
         assert "git push" not in script
-        guard = next(
-            step for candidate_job in workflow["jobs"].values() for step in candidate_job["steps"]
-            if "--check-only" in step.get("run", "") and branch in step["run"]
-        )
+        if workflow_name == "pipeline.yml":
+            guard_job = workflow["jobs"]["publish"]
+            guard = next(
+                step for step in guard_job["steps"]
+                if "--check-only" in step.get("run", "") and branch in step["run"]
+            )
+            guard_index = guard_job["steps"].index(guard)
+            assert guard_index < guard_job["steps"].index(_step(guard_job, "发布规则产物到 artifacts 分支"))
+            assert guard_index < guard_job["steps"].index(_step(guard_job, "发布 Release"))
+        else:
+            guard_job = workflow["jobs"]["prepare"]
+            guard = next(
+                step for step in guard_job["steps"]
+                if "--check-only" in step.get("run", "") and branch in step["run"]
+            )
+            assert "prepare" in job["needs"]
+            assert guard_job["steps"].index(guard) < guard_job["steps"].index(_step(guard_job, "检查并升级内核钉扎"))
         assert guard["env"]["GH_TOKEN"] == "${{ github.token }}"
 
 
