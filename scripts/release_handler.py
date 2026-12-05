@@ -15,6 +15,7 @@ import threading
 import time
 import zipfile
 import zlib
+from dataclasses import dataclass
 from pathlib import Path
 
 import manifest
@@ -158,12 +159,11 @@ def _parse_release_sums(raw, zip_name):
     return entries
 
 
-def local_product_hashes():
+def _local_product_paths():
     entries = {}
     for folder, ext in TARGET_CONFIG.items():
         if not os.path.exists(folder):
             continue
-        folder_entries = {}
         for root, dirs, files in os.walk(folder):
             dirs[:] = [d for d in dirs if not d.startswith(".")]
             for file in files:
@@ -171,9 +171,50 @@ def local_product_hashes():
                     continue
                 path = os.path.join(root, file)
                 rel = os.path.relpath(path, REPO_ROOT).replace("\\", "/")
-                folder_entries[rel] = file_sha256(path)
-        entries.update(sorted(folder_entries.items()))
+                entries[path] = rel
     return entries
+
+
+def _hash_product_paths(paths):
+    return {rel: file_sha256(path) for path, rel in paths.items()}
+
+
+def local_product_hashes():
+    return _hash_product_paths(_local_product_paths())
+
+
+def _product_identities(paths):
+    identities = {}
+    for path in paths:
+        info = os.stat(path)
+        identities[path] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return identities
+
+
+@dataclass(frozen=True)
+class _PlanningProducts:
+    hashes: dict[str, str]
+    identities: dict[str, tuple[int, int, int, int, int]]
+
+    @classmethod
+    def capture(cls):
+        paths = _local_product_paths()
+        try:
+            identities = _product_identities(paths)
+            hashes = _hash_product_paths(paths)
+        except OSError as exc:
+            raise ReleaseError(f"无法读取发布规划的本地产物: {exc}") from exc
+        return cls(hashes, identities)
+
+    def current_hashes(self):
+        # 规划会等待远端读取；复用前重查文件集合和身份，不能沿用已变化的产物摘要。
+        try:
+            current = _product_identities(_local_product_paths())
+        except OSError as exc:
+            raise ReleaseError(f"无法复核发布规划的本地产物: {exc}") from exc
+        if current != self.identities:
+            raise ReleaseError("发布规划期间本地产物已变化")
+        return self.hashes
 
 
 def safe_zip_member_name(name):
@@ -285,7 +326,7 @@ def verify_zip_content(zip_bytes, local_hashes):
     return True, "ZIP 路径与逐文件内容一致"
 
 
-def verify_release_reusable(release_tag, tag_id, *, records=None):
+def verify_release_reusable(release_tag, tag_id, *, records=None, planning_products=None):
     assets = (
         release_assets(release_tag) if records is None
         else {name: item["digest"] or "" for name, item in records.items() if item["state"] == "uploaded"}
@@ -332,7 +373,10 @@ def verify_release_reusable(release_tag, tag_id, *, records=None):
     if zip_digest and zip_digest != actual_zip_digest:
         return False, "ZIP 原始字节与远端 digest 不匹配"
 
-    local_hashes = local_product_hashes()
+    try:
+        local_hashes = local_product_hashes() if planning_products is None else planning_products.current_hashes()
+    except ReleaseError as exc:
+        return False, str(exc)
     if not local_hashes:
         return False, "本地没有可校验产物"
     if sums_entries != {zip_name: actual_zip_digest, **local_hashes}:
@@ -400,6 +444,13 @@ RULES_LEGACY_TAG_RE = re.compile(r"^rules-(\d{8})-(\d{4})$")
 TAG_DEREF_LIMIT = 3
 TAG_OBJECT_JQ = '[.object.type, .object.sha] | @tsv'
 GIT_SHA_RE = re.compile(r"[0-9a-f]{40,64}")
+LATEST_RELEASE_QUERY = """
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    latestRelease { tagName isLatest }
+  }
+}
+"""
 
 
 def _parse_tag_object(raw):
@@ -473,8 +524,10 @@ def orphan_tag_created_at(tag):
         return None
 
 
-def release_content_digest():
-    entries = json.dumps(sorted(local_product_hashes().items()), ensure_ascii=True, separators=(",", ":"))
+def release_content_digest(*, local_hashes=None):
+    if local_hashes is None:
+        local_hashes = local_product_hashes()
+    entries = json.dumps(sorted(local_hashes.items()), ensure_ascii=True, separators=(",", ":"))
     return hashlib.sha256(f"ruleset-foundry release v1\0{entries}".encode()).hexdigest()
 
 
@@ -485,24 +538,36 @@ def current_release_tag(digest=None):
 
 
 def latest_rules_release_tag():
-    raw = run_gh(["release", "list", "--limit", "100", "--json", "tagName,isLatest"])
+    raw = run_gh([
+        "api",
+        "graphql",
+        "-F",
+        "owner={owner}",
+        "-F",
+        "name={repo}",
+        "-f",
+        f"query={LATEST_RELEASE_QUERY}",
+    ])
     if raw is None:
-        return None
+        raise ReleaseError("latest Release 查询失败，拒绝按无 latest 继续")
     try:
-        releases = json.loads(raw)
-    except (TypeError, ValueError) as e:
-        warning(f"  gh release list 返回无法解析的 JSON: {e}")
+        payload = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise ReleaseError("latest Release 查询返回无法解析的 JSON") from exc
+    if not isinstance(payload, dict) or payload.get("errors"):
+        raise ReleaseError("latest Release 查询响应包含错误或不是对象")
+    try:
+        latest = payload["data"]["repository"]["latestRelease"]
+    except (KeyError, TypeError) as exc:
+        raise ReleaseError("latest Release 查询响应缺少完整数据结构") from exc
+    if latest is None:
         return None
-    if not isinstance(releases, list):
-        warning("  gh release list 返回的不是列表，按查询失败处理")
-        return None
-    for rel in releases:
-        if not isinstance(rel, dict):
-            continue
-        tag = rel.get("tagName")
-        if isinstance(tag, str) and RULES_TAG_RE.fullmatch(tag) and rel.get("isLatest") is True:
-            return tag
-    return None
+    if not isinstance(latest, dict) or latest.get("isLatest") is not True:
+        raise ReleaseError("latest Release 查询响应未确认有效的 latest 对象")
+    tag = latest.get("tagName")
+    if not isinstance(tag, str) or not tag:
+        raise ReleaseError("latest Release 查询响应缺少有效 tag")
+    return tag if RULES_TAG_RE.fullmatch(tag) else None
 
 
 def _releases_for_cleanup():
@@ -542,7 +607,33 @@ def _releases_for_cleanup():
     return releases, complete
 
 
+def _restore_tag_if_release_appeared(tag, target):
+    releases, complete = _releases_for_cleanup()
+    if complete and tag not in releases:
+        return
+    current = _read_tag_ref(tag)
+    if current is not None:
+        if current != target:
+            warning(f"  tag {tag} 已被新的发布对象占用，保留其现有目标")
+        return
+    # 平台没有按原对象 SHA 条件删除的接口，删除与最后一次枚举之间存在窗口。
+    # 删除后无法证明没有同名 Release 时，按可能误删处理并恢复删除前记录的目标。
+    if run_gh([
+        "api", "repos/{owner}/{repo}/git/refs", "--method", "POST",
+        "-f", f"ref=refs/tags/{tag}", "-f", f"sha={target[1]}",
+    ]) is None:
+        raise ReleaseError(
+            f"删除后无法确认 tag {tag} 未被同名 Release 占用，且自动恢复失败；"
+            f"请人工核对并恢复 refs/tags/{tag} 到 {target[1]}"
+        )
+    warning(f"  删除后检测到同名 Release 或无法确认其缺席，已恢复 tag: {tag}")
+
+
 def _delete_tag_without_release(tag):
+    target = _read_tag_ref(tag)
+    if target is None:
+        warning(f"  无法记录 tag 当前目标，删除后无法自动恢复，保留 tag: {tag}")
+        return False
     releases, complete = _releases_for_cleanup()
     if not complete or tag in releases:
         warning(f"  无法确认对应 Release 不存在，保留 tag: {tag}")
@@ -551,6 +642,7 @@ def _delete_tag_without_release(tag):
     if run_gh(["api", "-X", "DELETE", f"repos/{{owner}}/{{repo}}/git/refs/tags/{tag}"]) is None:
         warning(f"  删除 tag 失败，留待下轮重试: {tag}")
         return False
+    _restore_tag_if_release_appeared(tag, target)
     return True
 
 
@@ -983,10 +1075,15 @@ def zip_target_files(asset_id):
     return zip_name, file_manifest
 
 
-def write_sha256sums(zip_name, file_map):
+def write_sha256sums(zip_name, file_map, *, planning_products=None):
     """SHA256SUMS：zip 一行 + 各产物文件逐行，供用户 sha256sum -c 校验。"""
     paths = [arcname.replace("\\", "/") for folder in TARGET_CONFIG for arcname in sorted(file_map.get(folder, []))]
-    return _write_release_sums(zip_name, file_sha256(zip_name), {path: file_sha256(path) for path in paths})
+    if planning_products is None:
+        product_hashes = {path: file_sha256(path) for path in paths}
+    else:
+        captured = planning_products.current_hashes()
+        product_hashes = {path: captured[path] for path in paths}
+    return _write_release_sums(zip_name, file_sha256(zip_name), product_hashes)
 
 
 def _write_release_sums(zip_name, zip_digest, product_hashes):
@@ -1284,7 +1381,10 @@ def _create_release_draft(tag, title, notes, record):
 
 
 def cleanup_old_releases(current_tag, now_utc=None):
-    """清理超过 KEEP_DAYS 的自动 Release 与孤立 tag；失败只告警，不影响已完成的发布。"""
+    """清理超过 KEEP_DAYS 的自动 Release 与孤立 tag；失败通常只告警，不影响已完成的发布。
+
+    tag 删除后无法排除误删且自动恢复失败时抛出 ReleaseError，要求人工核对。
+    """
     info(f"清理 {KEEP_DAYS} 天前的旧 Release...")
     releases, complete = _releases_for_cleanup()
     cutoff_time = (now_utc or datetime.datetime.now(datetime.UTC)) - datetime.timedelta(days=KEEP_DAYS)
@@ -1340,7 +1440,7 @@ def _upload_draft_asset(draft, tag_object, path):
         raise ReleaseError("草稿资产上传失败，保留草稿供后续核验")
 
 
-def prepare_release_plan(tag, digest):
+def prepare_release_plan(tag, digest, *, planning_products=None):
     release = find_release(tag)
     if release is not None and not release["draft"]:
         try:
@@ -1353,7 +1453,9 @@ def prepare_release_plan(tag, digest):
         record, tag_object = draft_provenance(tag, digest, release)
     assets = release_asset_records(release["id"]) if release is not None else {}
     if release is not None and not release["draft"]:
-        reusable, why = verify_release_reusable(tag, tag.removeprefix("rules-"), records=assets)
+        reusable, why = verify_release_reusable(
+            tag, tag.removeprefix("rules-"), records=assets, planning_products=planning_products,
+        )
         if not reusable:
             raise ReleaseError(f"已公开目标 Release 不可复用（{why}），禁止覆盖资产")
     return release, record, tag_object, assets
@@ -1386,10 +1488,10 @@ def _read_existing_draft_asset(tag, asset):
     return _read_draft_asset_bytes(tag, asset)
 
 
-def _plan_draft_repairs(tag, assets, paths):
+def _plan_draft_repairs(tag, assets, paths, *, planning_products=None):
     tag_id = tag.removeprefix("rules-")
     zip_name = f"merged-rules-{tag_id}.zip"
-    local_hashes = local_product_hashes()
+    local_hashes = local_product_hashes() if planning_products is None else planning_products.current_hashes()
     if not local_hashes:
         raise ReleaseError("本地没有可校验产物，拒绝修复草稿")
     zip_bytes, zip_digest = _read_existing_draft_asset(tag, assets.get(zip_name))
@@ -1459,7 +1561,7 @@ def _delete_draft_asset(draft, tag_object, assets, name, bad_digest):
         raise ReleaseError(f"无法清理草稿资产 {name}")
 
 
-def _complete_draft(tag, release, tag_object, assets, repairs, *, download_failure=None):
+def _complete_draft(tag, release, tag_object, assets, repairs, *, download_failure=None, planning_products=None):
     if extra := sorted(set(assets) - expected_assets(tag.removeprefix("rules-"))):
         raise ReleaseError(f"草稿多出资产 {extra}，拒绝修改")
     remaining = assets.copy()
@@ -1473,7 +1575,9 @@ def _complete_draft(tag, release, tag_object, assets, repairs, *, download_failu
     for attempt in range(ASSET_CONFIRM_ATTEMPTS):
         try:
             assets = release_asset_records(release["id"])
-            reusable, why = verify_release_reusable(tag, tag.removeprefix("rules-"), records=assets)
+            reusable, why = verify_release_reusable(
+                tag, tag.removeprefix("rules-"), records=assets, planning_products=planning_products,
+            )
         except ReleaseError as exc:
             why = str(exc)
         else:
@@ -1498,7 +1602,7 @@ def _complete_draft(tag, release, tag_object, assets, repairs, *, download_failu
     return assets
 
 
-def process_release(tag, digest, plan, tag_date, tag_time):
+def process_release(tag, digest, plan, tag_date, tag_time, *, planning_products=None):
     release, record, tag_object, assets = plan
     tag_id = tag.removeprefix("rules-")
     if release is None or release["draft"]:
@@ -1508,7 +1612,7 @@ def process_release(tag, digest, plan, tag_date, tag_time):
             if release is None:
                 zip_file, file_map = zip_target_files(tag_id)
                 paths.append(zip_file)
-                paths.append(write_sha256sums(zip_file, file_map))
+                paths.append(write_sha256sums(zip_file, file_map, planning_products=planning_products))
                 if record is None:
                     record, tag_object = draft_provenance(tag, digest, None, create=True)
                 notes = generate_release_notes(tag_date, tag_time, file_map)
@@ -1522,10 +1626,13 @@ def process_release(tag, digest, plan, tag_date, tag_time):
                 repairs = []
                 if set(assets) <= expected_assets(tag_id):
                     try:
-                        repairs = _plan_draft_repairs(tag, assets, paths)
+                        repairs = _plan_draft_repairs(tag, assets, paths, planning_products=planning_products)
                     except _DraftAssetDownloadFailed as exc:
                         download_failure = str(exc)
-            assets = _complete_draft(tag, release, tag_object, assets, repairs, download_failure=download_failure)
+            assets = _complete_draft(
+                tag, release, tag_object, assets, repairs,
+                download_failure=download_failure, planning_products=planning_products,
+            )
             release = {**release, "draft": False}
         finally:
             for path in paths:
@@ -1534,7 +1641,7 @@ def process_release(tag, digest, plan, tag_date, tag_time):
     if release_asset_records(release_id) != assets:
         raise ReleaseError(f"设置 latest 前 Release {release_id} 的资产记录已变化")
     # 草稿公开或复用后，列表元数据仍可能与实际下载内容不同步。
-    reusable, why = verify_release_reusable(tag, tag_id, records=assets)
+    reusable, why = verify_release_reusable(tag, tag_id, records=assets, planning_products=planning_products)
     if not reusable:
         raise ReleaseError(f"设置 latest 前 Release {release_id} 的资产内容复核失败（{why}）")
     _check_release_state(release, tag_object)
@@ -1565,9 +1672,10 @@ def main():
     try:
         if c1 != c2 or not c1:
             raise ReleaseError(f"产物数量不一致或为空: .txt={c1} 与 .mrs={c2}")
-        digest = release_content_digest()
+        planning_products = _PlanningProducts.capture()
+        digest = release_content_digest(local_hashes=planning_products.hashes)
         release_tag = current_release_tag(digest)
-        plan = prepare_release_plan(release_tag, digest)
+        plan = prepare_release_plan(release_tag, digest, planning_products=planning_products)
         force = os.getenv("FORCE_RELEASE", "").lower() in ("1", "true", "yes")
         publish, why = should_publish(combined_hash, load_last_hash(), CHANGE_DETECTION, force=force)
         if not publish:
@@ -1581,7 +1689,10 @@ def main():
         info(f"目标发布标签: {release_tag}，{why} ({c1 + c2} 个文件)")
         if publish:
             now_bj = beijing_now()
-            process_release(release_tag, digest, plan, now_bj.strftime("%Y-%m-%d"), now_bj.strftime("%H:%M:%S"))
+            process_release(
+                release_tag, digest, plan, now_bj.strftime("%Y-%m-%d"), now_bj.strftime("%H:%M:%S"),
+                planning_products=planning_products,
+            )
             ensure_publish_current()
             if CHANGE_DETECTION:
                 save_last_hash(combined_hash)
