@@ -9,6 +9,7 @@
 - ``statusCheckRollup`` 用于观察状态；必需 CI 另经 REST 核验 Actions App、精确 PR/head 与同一 CI attempt，
   ``--match-head-commit`` 负责兜底读取与合并之间的 head 漂移；
 - 已 MERGED 视为幂等成功，不再合并/评论；合并后回读确认 MERGED，评论失败只告警。
+- 单次事件只评估一次；等待、阻塞或错误均返回，不做睡眠重评或定时补扫。
 
 退出码：0 = merge/wait/block；1 = 配置、API 或合并错误（reconcile 中单个 PR 出错
 会继续处理其余 PR，最后仍以 1 退出）。
@@ -720,18 +721,23 @@ def process_pr(gh, config, pr, expected_sha=None, dry_run=False):
     return decision
 
 
-def run_single(gh, config, pr_number=None, head_branch=None, head_sha=None, dry_run=False):
+def _locate_pr(gh, pr_number, head_branch, head_sha):
     if pr_number is not None:
-        pr = gh.view_pr(pr_number)
-    elif head_branch:
-        prs = gh.list_open_prs(head=head_branch)
-        if not prs and head_sha and SHA_RE.fullmatch(head_sha):
-            return Decision(BLOCK_KIND, f"分支 {head_branch} 没有开放 PR，跳过该事件", head_sha=head_sha)
-        if len(prs) != 1:
-            raise GhError(f"按 head 分支 {head_branch} 找到 {len(prs)} 个开放 PR，无法唯一确定")
-        pr = prs[0]
-    else:
+        return gh.view_pr(pr_number)
+    prs = gh.list_open_prs(head=head_branch)
+    if not prs and head_sha and SHA_RE.fullmatch(head_sha):
+        return Decision(BLOCK_KIND, f"分支 {head_branch} 没有开放 PR，跳过该事件", head_sha=head_sha)
+    if len(prs) != 1:
+        raise GhError(f"按 head 分支 {head_branch} 找到 {len(prs)} 个开放 PR，无法唯一确定")
+    return prs[0]
+
+
+def run_single(gh, config, pr_number=None, head_branch=None, head_sha=None, dry_run=False):
+    if pr_number is None and not head_branch:
         raise GhError("必须提供 PR 编号或 head 分支")
+    pr = _locate_pr(gh, pr_number, head_branch, head_sha)
+    if isinstance(pr, Decision):
+        return pr
     return process_pr(gh, config, pr, expected_sha=head_sha, dry_run=dry_run)
 
 

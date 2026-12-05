@@ -1,3 +1,4 @@
+import pytest
 import utils
 
 
@@ -11,27 +12,25 @@ def products(root):
 
 
 class TestCombinedHashIncludesPath:
-    def test_txt_rename_changes_hash(self, work_dir):
+    @pytest.mark.parametrize("kind", ["txt", "mrs"], ids=["txt-rename", "mrs-rename"])
+    def test_rename_changes_hash(self, work_dir, kind):
         txt, mrs = products(work_dir)
-        source = txt / "a.txt"
-        source.write_text("# h\na.com\n", encoding="utf-8")
+        if kind == "txt":
+            source = txt / "a.txt"
+            source.write_text("# h\na.com\n", encoding="utf-8")
+            target = txt / "z.txt"
+            expected_counts = (1, 1)
+        else:
+            source = mrs / "rules.mrs"
+            target = mrs / "other.mrs"
+            expected_counts = (0, 1)
         first, c1, c2 = utils.combined_products_hash(str(txt), str(mrs))
 
-        source.rename(txt / "z.txt")
+        source.rename(target)
         second, c1_after, c2_after = utils.combined_products_hash(str(txt), str(mrs))
 
         assert first != second
-        assert (c1, c2) == (c1_after, c2_after) == (1, 1)
-
-    def test_mrs_rename_changes_hash(self, work_dir):
-        txt, mrs = products(work_dir)
-        first, c1, c2 = utils.combined_products_hash(str(txt), str(mrs))
-
-        (mrs / "rules.mrs").rename(mrs / "other.mrs")
-        second, c1_after, c2_after = utils.combined_products_hash(str(txt), str(mrs))
-
-        assert first != second
-        assert (c1, c2) == (c1_after, c2_after) == (0, 1)
+        assert (c1, c2) == (c1_after, c2_after) == expected_counts
 
     def test_relative_subdir_changes_hash(self, work_dir):
         txt, mrs = products(work_dir)

@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -38,6 +39,39 @@ def commit_all(repo):
 
 def run(*extra, txt=PRODUCT_TXT, mrs=PRODUCT_MRS, ref="HEAD"):
     return artifact_tree.main(["--ref", ref, "--txt-dir", txt, "--mrs-dir", mrs, *extra])
+
+
+def install_cli(repo):
+    scripts = repo / "scripts"
+    scripts.mkdir()
+    for name in ("artifact_tree.py", "utils.py"):
+        shutil.copyfile(REPO / "scripts" / name, scripts / name)
+    return scripts / "artifact_tree.py"
+
+
+def cli_command(script, txt_dir=PRODUCT_TXT, mrs_dir=PRODUCT_MRS, ref="HEAD"):
+    return [
+        sys.executable,
+        str(script),
+        "--ref",
+        ref,
+        "--txt-dir",
+        str(txt_dir),
+        "--mrs-dir",
+        str(mrs_dir),
+    ]
+
+
+def run_cli(script, cwd, txt_dir=PRODUCT_TXT, mrs_dir=PRODUCT_MRS, ref="HEAD"):
+    env = {**os.environ, "PYTHONPATH": str(script.parent), "PYTHONDONTWRITEBYTECODE": "1"}
+    return subprocess.run(
+        cli_command(script, txt_dir, mrs_dir, ref),
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+    )
 
 
 @pytest.fixture
@@ -256,24 +290,16 @@ def test_fetch_head_ref_matches_pipeline_usage(repo, monkeypatch):
 
 def test_cli_exit_codes(repo, monkeypatch):
     monkeypatch.chdir(repo)
-    env = {**os.environ, "PYTHONPATH": str(REPO / "scripts")}
-    command = [
-        sys.executable,
-        str(REPO / "scripts" / "artifact_tree.py"),
-        "--ref",
-        "HEAD",
-        "--txt-dir",
-        PRODUCT_TXT,
-        "--mrs-dir",
-        PRODUCT_MRS,
-    ]
+    script = install_cli(repo)
+    command = cli_command(script)
+    env = {**os.environ, "PYTHONPATH": str(script.parent)}
     matched = subprocess.run(command, cwd=repo, capture_output=True, text=True, env=env)
     assert matched.returncode == 0, matched.stderr
     (repo / PRODUCT_TXT / "a.txt").write_text("1.1.1.1\n# drift\n", encoding="utf-8")
     mismatched = subprocess.run(command, cwd=repo, capture_output=True, text=True, env=env)
     assert mismatched.returncode == artifact_tree.MISMATCH_EXIT
     failing = subprocess.run(
-        [*command[:3], "does-not-exist", *command[4:]],
+        cli_command(script, ref="does-not-exist"),
         cwd=repo,
         capture_output=True,
         text=True,
@@ -281,6 +307,39 @@ def test_cli_exit_codes(repo, monkeypatch):
     )
     assert failing.returncode == artifact_tree.ERROR_EXIT
     assert "::error::" in failing.stderr
+
+
+@pytest.mark.parametrize("foreign_git", [False, True], ids=["non-git-caller", "other-git-repository"])
+def test_cli_anchors_absolute_products_to_script_checkout(repo, work_dir, foreign_git, monkeypatch):
+    script = install_cli(repo)
+    caller = work_dir / "caller"
+    caller.mkdir()
+    if foreign_git:
+        git(caller, "init", "-q", "-b", "main")
+    else:
+        monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(work_dir))
+
+    result = run_cli(
+        script,
+        caller,
+        txt_dir=repo / PRODUCT_TXT,
+        mrs_dir=repo / PRODUCT_MRS,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_cli_anchors_relative_products_to_script_checkout_from_repo_subdir(repo):
+    script = install_cli(repo)
+    caller = repo / "nested"
+    (caller / PRODUCT_TXT).mkdir(parents=True)
+    (caller / PRODUCT_MRS).mkdir()
+    (caller / PRODUCT_TXT / "a.txt").write_text("decoy\n", encoding="utf-8")
+    (caller / PRODUCT_MRS / "a.mrs").write_bytes(b"decoy")
+
+    result = run_cli(script, caller)
+
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def _fake_git(output):

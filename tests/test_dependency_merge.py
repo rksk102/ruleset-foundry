@@ -1,5 +1,6 @@
 import copy
 import json
+import subprocess
 
 import dependency_merge as dm
 import pytest
@@ -298,7 +299,7 @@ def test_pr40_like_eligible_pr_is_dry_run_merge():
     assert comment_calls(fake) == []
 
 
-def test_real_merge_uses_plain_merge_and_exact_head_sha():
+def test_real_merge_uses_plain_merge_exact_head_sha_and_comment():
     decision, fake = run_pr(make_pr(), dry_run=False)
 
     assert decision.kind == dm.MERGE_KIND
@@ -307,11 +308,6 @@ def test_real_merge_uses_plain_merge_and_exact_head_sha():
         ["pr", "merge", "40", "--repo", REPO, "--merge", "--match-head-commit", SHA]
     ]
     assert fake.prs[40]["state"] == "MERGED"
-
-
-def test_successful_merge_comment_contains_head_marker():
-    decision, fake = run_pr(make_pr(), dry_run=False)
-
     bodies = fake.comments[40]
     assert len(bodies) == 1
     body = bodies[0]
@@ -320,7 +316,6 @@ def test_successful_merge_comment_contains_head_marker():
     assert "`main` 的必需检查已通过" in body
     assert "`python-dependencies`" in body
     assert f"`{SHA[:12]}`" in body
-    assert decision.merged is True
 
 
 def test_existing_head_marker_comment_is_deduplicated():
@@ -934,6 +929,22 @@ def test_subprocess_runner_requires_gh_token(monkeypatch):
         dm.subprocess_runner(["pr", "view", "40"])
 
 
+def test_subprocess_runner_uses_default_gh_timeout(monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    observed = []
+
+    def run(cmd, **kwargs):
+        observed.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(dm.subprocess, "run", run)
+
+    with pytest.raises(dm.GhError, match=str(dm.GH_TIMEOUT)):
+        dm.subprocess_runner(["pr", "view", "40"])
+
+    assert observed == [dm.GH_TIMEOUT]
+
+
 def test_main_dry_run_true_does_not_merge(work_dir):
     fake = FakeGh([make_pr()])
 
@@ -980,6 +991,8 @@ def test_main_wait_is_exit_zero(work_dir):
 
     assert code == 0
     assert merge_calls(fake) == []
+    assert comment_calls(fake) == []
+    assert len([call for call in fake.calls if call[:2] == ["pr", "view"]]) == 1
 
 
 def test_main_block_is_exit_zero(work_dir):
@@ -1061,3 +1074,16 @@ def test_main_appends_step_summary_without_secrets(work_dir, monkeypatch):
     assert SHA in text
     assert "合并" in text
     assert "super-secret-token" not in text
+
+
+def test_wait_decision_returns_without_retry_or_write():
+    pr = make_pr(mergeable="UNKNOWN")
+    fake = FakeGh([pr])
+    gh = dm.Gh(REPO, runner=fake)
+
+    decision = dm.run_single(gh, CONFIG, pr_number=pr["number"], dry_run=False)
+
+    assert decision.kind == dm.WAIT_KIND
+    assert len([call for call in fake.calls if call[:2] == ["pr", "view"]]) == 1
+    assert merge_calls(fake) == []
+    assert comment_calls(fake) == []

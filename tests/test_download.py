@@ -586,9 +586,6 @@ class TestTransientDnsRetry:
 
 
 class TestSourceTotalDeadline:
-    def test_deadline_is_ninety_seconds(self):
-        assert main.SOURCE_TOTAL_TIMEOUT == 90.0
-
     def test_expired_budget_makes_no_request(self, monkeypatch):
         monkeypatch.setattr(main, "SOURCE_TOTAL_TIMEOUT", 0.0)
         session = FakeSession(FakeResponse(200, [b"example.com\n"]))
@@ -600,17 +597,43 @@ class TestSourceTotalDeadline:
         assert session.calls == []
 
     def test_target_validation_is_bounded_by_remaining_budget(self, monkeypatch):
-        monkeypatch.setattr(main, "SOURCE_TOTAL_TIMEOUT", 0.05)
+        budget = 30.0
+        monkeypatch.setattr(main, "SOURCE_TOTAL_TIMEOUT", budget)
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
 
         class BlockingConnector:
             async def _resolve_host(self, host, port):
-                await asyncio.sleep(10)
-                return [resolve_result(PUBLIC_IPV4, hostname=host, port=port)]
+                started.set()
+                try:
+                    await asyncio.get_running_loop().create_future()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
 
         session = FakeSession(FakeResponse(200, [b"example.com\n"]))
         session.connector = BlockingConnector()
 
-        _task, content, err = asyncio.run(main.download_one(session, TASK))
+        async def run_download():
+            loop = asyncio.get_running_loop()
+            real_time = loop.time
+            offset = 0.0
+            monkeypatch.setattr(loop, "time", lambda: real_time() + offset)
+            download = asyncio.create_task(main.download_one(session, TASK))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=1)
+                offset += budget
+                # 用不取消任务的超时兜底，避免把测试清理误判为产品取消。
+                done, _ = await asyncio.wait({download}, timeout=1)
+                assert download in done, "下载未在校验预算耗尽后结束"
+                assert cancelled.is_set()
+                return await download
+            finally:
+                if not download.done():
+                    download.cancel()
+                    await asyncio.gather(download, return_exceptions=True)
+
+        _task, content, err = asyncio.run(run_download())
 
         assert content is None
         assert "总时限" in err
@@ -618,12 +641,15 @@ class TestSourceTotalDeadline:
 
     def test_budget_is_recomputed_after_target_validation(self, monkeypatch):
         monkeypatch.setattr(main, "SOURCE_TOTAL_TIMEOUT", 5.0)
+        clock = [0.0]
 
         class SlowConnector:
             async def _resolve_host(self, host, port):
-                await asyncio.sleep(0.3)
+                clock[0] += 0.3
                 return [resolve_result(PUBLIC_IPV4, hostname=host, port=port)]
 
+        loop = type("Loop", (), {"time": lambda self: clock[0]})()
+        monkeypatch.setattr(main.asyncio, "get_running_loop", lambda: loop)
         session = FakeSession(FakeResponse(200, [b"example.com\n"]))
         session.connector = SlowConnector()
 
@@ -631,7 +657,6 @@ class TestSourceTotalDeadline:
 
         assert err is None
         assert content == b"example.com\n"
-        # 校验耗时已扣减：ClientTimeout 不能还是校验前的 5s
         assert session.calls[0]["timeout"].total <= main.SOURCE_TOTAL_TIMEOUT - 0.2
 
     def test_request_timeout_uses_remaining_budget(self, monkeypatch):

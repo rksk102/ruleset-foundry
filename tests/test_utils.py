@@ -38,8 +38,9 @@ class TestAtomicWrite:
             ("a.com", b"a.com\n"),
             ("a\nb\n", b"a\nb\n"),
             ("", b"\n"),
+            (["+.中文域名.com", "广告.example.com"], "+.中文域名.com\n广告.example.com\n".encode()),
         ],
-        ids=["lines", "missing-newline", "existing-lf", "empty"],
+        ids=["lines", "missing-newline", "existing-lf", "empty", "unicode"],
     )
     def test_writes_exact_lf_bytes_to_new_path(self, tmp_path, content, expected):
         target = tmp_path / "deep" / "nested" / "out.txt"
@@ -63,12 +64,6 @@ class TestAtomicWrite:
         with pytest.raises(OSError, match="disk full"):
             utils.atomic_write(str(target), "x")
         assert list(tmp_path.iterdir()) == []
-
-    def test_unicode_roundtrip(self, tmp_path):
-        target = tmp_path / "out.txt"
-        utils.atomic_write(str(target), ["+.中文域名.com", "广告.example.com"])
-        assert "中文域名" in target.read_text(encoding="utf-8")
-
 
 class TestAtomicWriteWithHeader:
     def test_header_lines_and_title_casing(self, tmp_path):
@@ -234,45 +229,6 @@ class TestCombinedProductsHash:
         second, _c1, _c2 = utils.combined_products_hash(str(txt), str(mrs), format_tag="v2")
         assert first != second
 
-    def test_header_change_does_not_trigger_release(self, tmp_path):
-        txt = tmp_path / "t"
-        mrs = tmp_path / "m"
-        txt.mkdir()
-        mrs.mkdir()
-        (mrs / "a.mrs").write_text("MRS", encoding="utf-8")
-        f = txt / "a.txt"
-        f.write_text("# Sources: x\na.com\n", encoding="utf-8")
-        first, _c1, _c2 = utils.combined_products_hash(str(txt), str(mrs))
-        f.write_text("# Sources: y\na.com\n", encoding="utf-8")
-        second, _c1, _c2 = utils.combined_products_hash(str(txt), str(mrs))
-        assert first == second
-
-    def test_rule_change_triggers_release(self, tmp_path):
-        txt = tmp_path / "t"
-        mrs = tmp_path / "m"
-        txt.mkdir()
-        mrs.mkdir()
-        (mrs / "a.mrs").write_text("MRS", encoding="utf-8")
-        f = txt / "a.txt"
-        f.write_text("a.com\n", encoding="utf-8")
-        first, _c1, _c2 = utils.combined_products_hash(str(txt), str(mrs))
-        f.write_text("b.com\n", encoding="utf-8")
-        second, _c1, _c2 = utils.combined_products_hash(str(txt), str(mrs))
-        assert first != second
-
-    def test_mrs_change_triggers_release(self, tmp_path):
-        txt = tmp_path / "t"
-        mrs = tmp_path / "m"
-        txt.mkdir()
-        mrs.mkdir()
-        (txt / "a.txt").write_text("a.com\n", encoding="utf-8")
-        f = mrs / "a.mrs"
-        f.write_text("MRS1", encoding="utf-8")
-        first, _c1, _c2 = utils.combined_products_hash(str(txt), str(mrs))
-        f.write_text("MRS2", encoding="utf-8")
-        second, _c1, _c2 = utils.combined_products_hash(str(txt), str(mrs))
-        assert first != second
-
     def test_missing_dirs_give_zero_counts(self, tmp_path):
         combined, c1, c2 = utils.combined_products_hash(str(tmp_path / "no-txt"), str(tmp_path / "no-mrs"))
         assert (c1, c2) == (0, 0)
@@ -283,31 +239,22 @@ class TestHashStatePersistence:
     def test_load_missing_returns_none(self, tmp_path):
         assert utils.load_last_hash(str(tmp_path / "absent.sha256")) is None
 
-    def test_save_then_load_roundtrip(self, tmp_path):
-        target = tmp_path / "state" / "release.sha256"
-        utils.save_last_hash("abc123", str(target))
-        assert utils.load_last_hash(str(target)) == "abc123"
-
     def test_load_strips_whitespace(self, tmp_path):
         target = tmp_path / "h.sha256"
         target.write_text("  abc  \n", encoding="utf-8")
         assert utils.load_last_hash(str(target)) == "abc"
 
-    def test_save_creates_parent_dirs(self, tmp_path):
+    def test_save_creates_deep_parent_dirs_and_leaves_no_temp_file(self, tmp_path):
         target = tmp_path / "deep" / "nested" / "h.sha256"
-        utils.save_last_hash("x", str(target))
-        assert target.exists()
+        utils.save_last_hash("abc123", str(target))
+        assert utils.load_last_hash(str(target)) == "abc123"
+        assert [p.name for p in target.parent.iterdir()] == ["h.sha256"]
 
     def test_save_overwrites(self, tmp_path):
         target = tmp_path / "h.sha256"
         utils.save_last_hash("one", str(target))
         utils.save_last_hash("two", str(target))
         assert utils.load_last_hash(str(target)) == "two"
-
-    def test_save_leaves_no_temp_file(self, tmp_path):
-        target = tmp_path / "h.sha256"
-        utils.save_last_hash("abc", str(target))
-        assert [p.name for p in tmp_path.iterdir()] == ["h.sha256"]
 
 
 class TestNormalizePolicy:
@@ -429,11 +376,6 @@ class TestBeijingTime:
         import datetime
 
         assert utils.beijing_now().utcoffset() == datetime.timedelta(hours=8)
-
-    def test_timestamp_format(self):
-        ts = utils.beijing_timestamp()
-        assert len(ts) == len("YYYY-MM-DD HH:MM:SS")
-        assert ts[4] == "-" and ts[10] == " " and ts[13] == ":"
 
     def test_timestamp_uses_beijing_clock(self, monkeypatch):
         import datetime

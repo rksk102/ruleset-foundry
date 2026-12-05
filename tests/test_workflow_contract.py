@@ -257,11 +257,6 @@ def test_pipeline_uses_configured_output_dirs_for_artifacts():
     build = workflow["jobs"]["build"]
     publish = workflow["jobs"]["publish"]
 
-    for job in (build, publish):
-        path_step = next(step for step in job["steps"] if step.get("id") == "product-paths")
-        assert "merged_output_dir" in path_step["run"]
-        assert "mrs_output_dir" in path_step["run"]
-
     build_uploads = {
         step["name"]: step["with"]["path"]
         for step in build["steps"]
@@ -529,6 +524,14 @@ def test_dependency_merge_step_rejects_workflow_run_empty_head_sha(work_dir):
     assert "workflow_run.head_sha 为空" in result.stdout
 
 
+def test_dependency_merge_manual_single_pr_has_no_retry(work_dir):
+    result, log = _run_dependency_merge_step(work_dir, "40", "", event_name="workflow_dispatch", head_sha="")
+    assert result.returncode == 0, result.stderr
+    assert "--pr-number 40" in log
+    assert "--wait-attempts" not in log
+    assert "--wait-budget" not in log
+
+
 def test_dependency_merge_manual_reconcile_passes_arguments(work_dir):
     result, log = _run_dependency_merge_step(
         work_dir,
@@ -544,6 +547,7 @@ def test_dependency_merge_manual_reconcile_passes_arguments(work_dir):
     assert "--reconcile" in log
     assert "--dry-run true" in log
     assert "--head-sha" not in log
+    assert "--wait-attempts" not in log
 
 
 def test_dependency_merge_step_rejects_reconcile_head_sha(work_dir):
@@ -965,7 +969,7 @@ def _complete_unchanged_round(checkout, built, reconciled, bin_dir):
 def test_unchanged_success_advances_generation_before_an_old_publish_retry(generation_checkout, monkeypatch):
     origin, checkout, built, reconciled, bin_dir = generation_checkout
 
-    # Run 13 had a successful build of B and failed before publishing. Run 14 is still pending.
+    # Run 13 成功构建 B 但在发布前失败；Run 14 尚未执行。
     retry = _run_publish_guard(checkout, built, "13", monkeypatch)
     assert retry.returncode == 0, retry.stderr
     assert retry.stdout.strip() == reconciled

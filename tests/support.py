@@ -184,6 +184,9 @@ class GhStub:
         key = (cmd[0], cmd[1]) if len(cmd) > 1 else (cmd[0],)
         if key in self.responses:
             return self.responses[key]
+        if key == ("api", "graphql"):
+            latest = {"tagName": self.latest_tag, "isLatest": True} if self.latest_tag else None
+            return json.dumps({"data": {"repository": {"latestRelease": latest}}})
         if cmd[0] == "api" and len(cmd) > 1 and "/git/ref/tags/" in cmd[1]:
             ref = "refs/tags/" + cmd[1].rsplit("/git/ref/tags/", 1)[1]
             target = self.tag_refs.get(ref)

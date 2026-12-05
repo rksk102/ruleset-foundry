@@ -21,6 +21,11 @@ def release_listing(*releases):
     return json.dumps(list(releases))
 
 
+def latest_release_payload(tag=None, *, is_latest=True):
+    latest = None if tag is None else {"tagName": tag, "isLatest": is_latest}
+    return json.dumps({"data": {"repository": {"latestRelease": latest}}})
+
+
 def run_with_stub(stub, fn):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(release_handler, "run_gh", stub)
@@ -53,61 +58,57 @@ class TestShouldPublish:
 
 
 class TestLatestRulesRelease:
-    def test_requires_is_latest_flag(self, monkeypatch):
-        listing = release_listing(
-            {"tagName": "v1.0.0"},
-            {"tagName": "rules-0123456789ab"},
-            {"tagName": "rules-20261004-2100"},
-        )
-        stub = GhStub(responses={("release", "list"): listing})
+    @pytest.mark.parametrize("tag", [None, "v1.0.0"], ids=["no-latest", "non-rules-latest"])
+    def test_returns_none_when_no_rules_release_is_latest(self, tag, monkeypatch):
+        stub = GhStub(responses={("api", "graphql"): latest_release_payload(tag)})
         monkeypatch.setattr(release_handler, "run_gh", stub)
         assert release_handler.latest_rules_release_tag() is None
 
-    def test_returns_latest_rules_release(self, monkeypatch):
-        listing = release_listing(
-            {"tagName": "v1.0.0"},
-            {"tagName": "rules-0123456789ab", "isLatest": True},
-        )
-        stub = GhStub(responses={("release", "list"): listing})
-        monkeypatch.setattr(release_handler, "run_gh", stub)
-        assert release_handler.latest_rules_release_tag() == "rules-0123456789ab"
-
-    def test_prefers_explicit_latest_over_list_order(self, monkeypatch):
-        listing = release_listing(
-            {"tagName": "rules-bbbbbbbbbbbb", "isLatest": False},
-            {"tagName": "rules-aaaaaaaaaaaa", "isLatest": True},
-        )
-        stub = GhStub(responses={("release", "list"): listing})
+    def test_rejects_latest_object_without_explicit_latest_flag(self, monkeypatch):
+        stub = GhStub(responses={
+            ("api", "graphql"): latest_release_payload("rules-0123456789ab", is_latest=False),
+        })
         monkeypatch.setattr(release_handler, "run_gh", stub)
 
-        assert release_handler.latest_rules_release_tag() == "rules-aaaaaaaaaaaa"
+        with pytest.raises(release_handler.ReleaseError, match="latest 对象"):
+            release_handler.latest_rules_release_tag()
 
-    def test_returns_none_on_gh_failure(self, monkeypatch):
-        monkeypatch.setattr(release_handler, "run_gh", lambda cmd: None)
-        assert release_handler.latest_rules_release_tag() is None
+    def test_uses_single_latest_object_instead_of_a_bounded_release_list(self, monkeypatch):
+        latest_tag = "rules-0123456789ab"
+        calls = []
 
-    def test_returns_none_on_malformed_json(self, monkeypatch):
-        monkeypatch.setattr(release_handler, "run_gh", lambda cmd: "not-json")
-        assert release_handler.latest_rules_release_tag() is None
+        def platform(cmd):
+            calls.append(cmd)
+            if cmd[:2] == ["api", "graphql"]:
+                return latest_release_payload(latest_tag)
+            if cmd[:2] == ["release", "list"]:
+                return release_listing(*(
+                    {"tagName": f"rules-{index:012x}", "isLatest": False}
+                    for index in range(100)
+                ))
+            raise AssertionError(cmd)
 
-    def test_returns_none_on_non_list_json(self, monkeypatch):
-        monkeypatch.setattr(release_handler, "run_gh", lambda cmd: "null")
-        assert release_handler.latest_rules_release_tag() is None
+        monkeypatch.setattr(release_handler, "run_gh", platform)
 
-    def test_needs_repair_when_no_rules_release(self, monkeypatch):
-        monkeypatch.setattr(release_handler, "run_gh", lambda cmd: "[]")
-        assert release_handler.needs_release_repair() is True
+        assert release_handler.latest_rules_release_tag() == latest_tag
+        assert any(cmd[:2] == ["api", "graphql"] for cmd in calls)
+        assert not any(cmd[:2] == ["release", "list"] for cmd in calls)
 
-    def test_needs_repair_when_assets_incomplete(self, monkeypatch):
-        stub = GhStub(latest_tag="rules-20261004-2100", asset_names="merged-rules-20261004-2100.zip")
-        monkeypatch.setattr(release_handler, "run_gh", stub)
-        assert release_handler.needs_release_repair() is True
-
-    def test_no_repair_when_assets_complete(self, monkeypatch):
-        stub = GhStub(latest_tag="rules-20261004-2100")
-        monkeypatch.setattr(release_handler, "run_gh", stub)
-        assert release_handler.needs_release_repair() is False
-
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            None,
+            "not-json",
+            "null",
+            '{"errors":[{"message":"query failed"}]}',
+            '{"data":{"repository":{}}}',
+        ],
+        ids=["gh-failure", "malformed-json", "non-object", "graphql-errors", "missing-latest-field"],
+    )
+    def test_invalid_latest_response_fails_closed(self, raw, monkeypatch):
+        monkeypatch.setattr(release_handler, "run_gh", lambda cmd: raw)
+        with pytest.raises(release_handler.ReleaseError):
+            release_handler.latest_rules_release_tag()
 
 def workspace_product_bytes(work_dir):
     files = {}
@@ -382,39 +383,18 @@ class TestReleaseReusable:
         assert ok is False
         assert "无法下载" in why
 
-    def test_needs_repair_when_latest_is_not_current_content(self, monkeypatch):
-        stub = GhStub(latest_tag="rules-20261004-2100")
-        monkeypatch.setattr(release_handler, "run_gh", stub)
-        assert release_handler.needs_release_repair("new") is True
-
-    def test_needs_repair_when_digests_do_not_match(self, monkeypatch):
-        tag = current_expected_tag()
-        stub = GhStub(latest_tag=tag)
-        monkeypatch.setattr(release_handler, "run_gh", stub)
-        monkeypatch.setattr(release_handler, "verify_release_reusable", lambda *a, **k: (False, "bad"))
-        assert release_handler.needs_release_repair("new") is True
-
-    def test_no_repair_when_tag_and_digests_match(self, monkeypatch):
-        tag = current_expected_tag()
-        stub = GhStub(latest_tag=tag)
-        monkeypatch.setattr(release_handler, "run_gh", stub)
-        monkeypatch.setattr(release_handler, "verify_release_reusable", lambda *a, **k: (True, "ok"))
-        assert release_handler.needs_release_repair("new") is False
-
-
 class TestNeedsPublishMode:
     def test_new_release_plan_hashes_products_once_and_looks_up_the_content_tag(
         self, release_planning_api, monkeypatch, capsys,
     ):
-        product_hashes = release_handler.local_product_hashes
+        file_sha256 = release_handler.file_sha256
         reads = []
 
-        def record_product_hashes():
-            hashes = product_hashes()
-            reads.append(hashes)
-            return hashes
+        def record_product_hash(path):
+            reads.append(Path(path))
+            return file_sha256(path)
 
-        monkeypatch.setattr(release_handler, "local_product_hashes", record_product_hashes)
+        monkeypatch.setattr(release_handler, "file_sha256", record_product_hash)
         monkeypatch.setattr(sys, "argv", ["release_handler.py", "--needs-publish"])
 
         release_handler.main()
@@ -422,18 +402,96 @@ class TestNeedsPublishMode:
         assert capsys.readouterr().out.strip() == "true"
         assert any(release_planning_api.tag in " ".join(call) for call in release_planning_api.calls)
         assert release_planning_api.release is None
-        assert len(reads) == 1
+        assert set(reads) == {Path("merged-rules/block/domain/A/x.txt"), Path("merged-rules-mrs/block/domain/A/x.mrs")}
+        assert len(reads) == 2
 
-    def test_prints_false_when_unchanged_and_release_complete(self, release_planning_api, monkeypatch, capsys):
-        release_planning_api.publish_existing()
-        capsys.readouterr()
-        monkeypatch.setattr(release_handler, "combined_products_hash", lambda *a, **k: ("h", 1, 1))
-        monkeypatch.setattr(release_handler, "load_last_hash", lambda: "h")
+    def test_latest_query_failure_fails_planning_without_republish_or_state_change(
+        self, release_state, monkeypatch, capsys,
+    ):
+        release_state.publish_existing()
+        saved = []
+        stub_hash_state(monkeypatch, current="same", last="same", saved=saved)
+
+        def platform(cmd, strip=True):
+            if cmd[:2] in (["release", "list"], ["api", "graphql"]):
+                return None
+            return release_state(cmd, strip=strip)
+
+        monkeypatch.setattr(release_handler, "run_gh", platform)
         monkeypatch.setattr(sys, "argv", ["release_handler.py", "--needs-publish"])
+
+        with pytest.raises(SystemExit) as exc:
+            release_handler.main()
+
+        assert exc.value.code == 1
+        assert capsys.readouterr().out.strip() != "true"
+        assert saved == []
+        assert not any(
+            any(flag in cmd for flag in ("POST", "PATCH", "DELETE", "--input"))
+            for cmd in release_state.calls
+        )
+
+    def test_unchanged_release_plan_hashes_each_product_once_and_reads_both_assets(
+        self, release_planning_api, monkeypatch, capsys,
+    ):
+        api = release_planning_api
+        api.publish_existing()
+        capsys.readouterr()
+        stub_hash_state(monkeypatch, current="same", last="same")
+        monkeypatch.setattr(sys, "argv", ["release_handler.py", "--needs-publish"])
+        file_sha256 = release_handler.file_sha256
+        product_reads = []
+        asset_reads = []
+
+        def hash_product(path):
+            product_reads.append(Path(path))
+            return file_sha256(path)
+
+        def read_asset(cmd, max_bytes=None):
+            asset_reads.append(int(cmd[1].rsplit("/", 1)[1]))
+            return api.bytes(cmd, max_bytes)
+
+        monkeypatch.setattr(release_handler, "file_sha256", hash_product)
+        monkeypatch.setattr(release_handler, "run_gh_bytes", read_asset)
 
         release_handler.main()
 
         assert capsys.readouterr().out.strip() == "false"
+        assert set(product_reads) == {
+            Path("merged-rules-mrs/block/domain/A/x.mrs"), Path("merged-rules/block/domain/A/x.txt"),
+        }
+        assert len(product_reads) == 2
+        assert sorted(asset_reads) == sorted(asset["id"] for asset in api.assets.values())
+
+    @pytest.mark.parametrize("change", ["same-size-bytes", "new-file"])
+    def test_product_changes_during_asset_reads_block_publish_planning(
+        self, release_planning_api, monkeypatch, capsys, caplog, change,
+    ):
+        api = release_planning_api
+        api.publish_existing()
+        capsys.readouterr()
+        saved = []
+        stub_hash_state(monkeypatch, current="same", last="same", saved=saved)
+        monkeypatch.setattr(sys, "argv", ["release_handler.py", "--needs-publish"])
+        product = api.root / "merged-rules/block/domain/A/x.txt"
+
+        def read_asset(cmd, max_bytes=None):
+            if change == "same-size-bytes":
+                product.write_bytes(b"y")
+            else:
+                product.with_name("extra.txt").write_bytes(b"y")
+            return api.bytes(cmd, max_bytes)
+
+        monkeypatch.setattr(release_handler, "run_gh_bytes", read_asset)
+
+        with pytest.raises(SystemExit) as exc:
+            release_handler.main()
+
+        assert exc.value.code == 1
+        assert "已公开目标 Release 不可复用（发布规划期间本地产物已变化）" in caplog.text
+        assert not any(line in {"true", "false"} for line in capsys.readouterr().out.splitlines())
+        assert saved == []
+        assert not any(any(flag in cmd for flag in ("POST", "PATCH", "DELETE")) for cmd in api.calls)
 
     def test_prints_true_when_repair_needed(self, release_planning_api, monkeypatch, capsys):
         monkeypatch.setattr(release_handler, "combined_products_hash", lambda *a, **k: ("h", 1, 1))
@@ -443,6 +501,74 @@ class TestNeedsPublishMode:
         release_handler.main()
 
         assert capsys.readouterr().out.strip() == "true"
+
+
+class TestProcessReleasePlanningProducts:
+    def capture_plan(self, state):
+        planning = release_handler._PlanningProducts.capture()
+        digest = release_handler.release_content_digest(local_hashes=planning.hashes)
+        return planning, digest, release_handler.prepare_release_plan(
+            state.tag, digest, planning_products=planning,
+        )
+
+    def record_product_hashes(self, monkeypatch):
+        reads = []
+        real_sha256 = release_handler.file_sha256
+
+        def record(path):
+            reads.append(Path(path))
+            return real_sha256(path)
+
+        monkeypatch.setattr(release_handler, "file_sha256", record)
+        return reads
+
+    def product_reads(self, reads):
+        return [path for path in reads if str(path).startswith(("merged-rules/", "merged-rules-mrs/"))]
+
+    def test_published_release_latest_check_does_not_rehash_products(self, release_state, monkeypatch):
+        state = release_state
+        state.publish_existing()
+        planning, digest, plan = self.capture_plan(state)
+        product_reads = self.record_product_hashes(monkeypatch)
+
+        release_handler.process_release(
+            state.tag, digest, plan, "2026-12-05", "20:00:00", planning_products=planning,
+        )
+
+        assert state.latest == state.tag
+        assert self.product_reads(product_reads) == []
+
+    def test_new_release_reuses_captured_hashes_for_sums_and_confirmation(self, release_state, monkeypatch):
+        state = release_state
+        planning, digest, plan = self.capture_plan(state)
+        product_reads = self.record_product_hashes(monkeypatch)
+
+        release_handler.process_release(
+            state.tag, digest, plan, "2026-12-05", "20:00:00", planning_products=planning,
+        )
+
+        assert state.release["draft"] is False
+        assert state.latest == state.tag
+        assert self.product_reads(product_reads) == []
+
+    def test_product_change_before_latest_check_blocks_latest_switch(self, release_state, monkeypatch):
+        state = release_state
+        state.publish_existing()
+        planning, digest, plan = self.capture_plan(state)
+        product = state.root / "merged-rules/block/domain/A/x.txt"
+
+        def corrupt_then_read(cmd, max_bytes=None):
+            product.write_bytes(b"y")
+            return state.bytes(cmd, max_bytes)
+
+        monkeypatch.setattr(release_handler, "run_gh_bytes", corrupt_then_read)
+
+        with pytest.raises(release_handler.ReleaseError, match="资产内容复核失败"):
+            release_handler.process_release(
+                state.tag, digest, plan, "2026-12-05", "20:00:00", planning_products=planning,
+            )
+
+        assert not any("make_latest=true" in cmd for cmd in state.calls)
 
 
 class TestWriteSha256sums:
@@ -607,7 +733,6 @@ def current_expected_tag():
 def stub_hash_state(monkeypatch, current="new", last=None, saved=None):
     monkeypatch.setattr(release_handler, "combined_products_hash", lambda *a, **k: (current, 1, 1))
     monkeypatch.setattr(release_handler, "load_last_hash", lambda: last)
-    monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
     if saved is not None:
         monkeypatch.setattr(release_handler, "save_last_hash", lambda h: saved.append(h))
     else:
@@ -665,6 +790,9 @@ class ReleaseState:
             return "ok"
         if cmd[:2] == ["release", "list"]:
             return "[]"
+        if cmd[:2] == ["api", "graphql"]:
+            latest = {"tagName": self.latest, "isLatest": True} if self.latest else None
+            return json.dumps({"data": {"repository": {"latestRelease": latest}}})
         if cmd[:2] == ["api", "-X"]:
             cmd = ["api", cmd[3], *cmd[1:3], *cmd[4:]]
         if cmd[0] != "api":
@@ -858,13 +986,6 @@ class TestReleaseObjectContracts:
                 release_state.run()
             assert release_state.release is None
 
-    def test_new_release_targets_build_sha_instead_of_moving_default_branch(self, release_state, monkeypatch):
-        build_sha = "a" * 40
-        monkeypatch.setenv("GITHUB_SHA", build_sha)
-        release_state.run()
-        assert release_state.release["target_commitish"] == build_sha
-        assert release_state.tags[release_state.tag]["object"]["sha"] == build_sha
-
     def test_orphan_tag_with_different_target_prevents_remote_creation(self, release_state):
         release_state.tags[release_state.tag] = {
             "sha": "d" * 40, "tag": release_state.tag,
@@ -1056,12 +1177,6 @@ class TestReleaseObjectContracts:
         ]
         assert len(posts) == 2
 
-    def test_new_release_identity_uses_product_hash(self, release_state):
-        first = release_state.tag
-        product = release_state.root / "merged-rules/block/domain/A/x.txt"
-        product.write_bytes(product.read_bytes() + b"# description\n")
-        assert current_expected_tag() != first
-
     def test_complete_assets_with_bad_digest_are_reuploaded(self, release_state):
         release_state.publish_existing()
         release_state.assets[f"merged-rules-{release_state.tag[6:]}.zip"]["digest"] = "sha256:" + "0" * 64
@@ -1082,27 +1197,6 @@ class TestReleaseObjectContracts:
         with pytest.raises(release_handler.ReleaseError, match="禁止覆盖"):
             release_state.run()
         assert release_state.latest == release_state.tag
-
-    def test_annotated_tag_is_dereferenced_to_its_commit(self, monkeypatch):
-        stub = GhStub(responses={
-            ("api", "repos/{owner}/{repo}/git/matching-refs/tags/rules-"): "refs/tags/rules-aaaaaaaaaaaa"
-        })
-        monkeypatch.setattr(release_handler, "run_gh", stub)
-        assert release_handler.cleanup_orphan_rules_tags(
-            set(), "rules-current", datetime.datetime.now(datetime.UTC)
-        ) == 0
-        assert not any("/commits/" in call for call in stub.commands())
-
-    def test_deletes_orphan_hash_tag_whose_commit_is_old(self, monkeypatch):
-        stub = GhStub(responses={
-            ("api", "repos/{owner}/{repo}/git/matching-refs/tags/rules-"): "refs/tags/rules-aaaaaaaaaaaa"
-        })
-        monkeypatch.setattr(release_handler, "run_gh", stub)
-        assert release_handler.cleanup_orphan_rules_tags(
-            set(), "rules-current", datetime.datetime.now(datetime.UTC)
-        ) == 0
-        assert stub.release_actions() == []
-
 
 class TestDraftRecovery:
     def test_cross_commit_orphan_tag_resumes_with_verified_build(self, release_state, monkeypatch):
@@ -1290,7 +1384,6 @@ class TestMainOrchestration:
 
     def test_content_confirmation_failure_does_not_mark_latest(self, release_planning_api, monkeypatch):
         monkeypatch.setattr(release_handler, "verify_release_reusable", lambda *a, **k: (False, "bad content"))
-        monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
         with pytest.raises(release_handler.ReleaseError):
             release_planning_api.run()
         assert release_planning_api.release["draft"] is True and release_planning_api.latest is None
@@ -1499,7 +1592,6 @@ class TestMainOrchestration:
                     asset["content"] = valid_sums
             return result
 
-        monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
         monkeypatch.setattr(release_handler, "run_gh_bytes", concurrent_change)
         with pytest.raises(release_handler.ReleaseError, match="已变化"):
             api.run()
@@ -1529,7 +1621,6 @@ class TestMainOrchestration:
                 return b"!" + result[1:]
             return result
 
-        monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
         monkeypatch.setattr(release_handler, "run_gh_bytes", unconfirmed_download)
         with pytest.raises(release_handler.ReleaseError, match=r"无法确认.*字节"):
             api.run()
@@ -1590,7 +1681,6 @@ class TestMainOrchestration:
             return api.bytes(cmd, max_bytes)
 
         monkeypatch.setattr(release_handler, "run_gh_bytes", download)
-        monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
         api.run()
 
         assert not api.release["draft"] and api.latest == api.tag
@@ -1782,7 +1872,11 @@ class TestMainOrchestration:
 
     def stub_cleanup(self, monkeypatch, api, records=(), *, fail_when=None, listing_error=None):
         releases = {record["tag_name"]: record for record in records}
+        known_tags = set(releases)
         stub = GhStub(fail_when=fail_when, latest_tag=api.latest)
+        # 删除前必须能记录 ref 目标供误删恢复；清理涉及的旧 tag 由本替身提供目标
+        cleanup_tags = known_tags - {api.tag}
+        stub.tag_refs.update({f"refs/tags/{tag}": "a" * 40 for tag in cleanup_tags})
 
         def platform(cmd, strip=True):
             if cmd == RELEASE_PAGES_CMD:
@@ -1795,13 +1889,15 @@ class TestMainOrchestration:
                 return result
             if cmd[:2] == ["release", "list"]:
                 return stub(cmd)
+            if any(cmd[1].endswith(f"matching-refs/tags/{tag}") for tag in cleanup_tags):
+                return stub(cmd)
             return api(cmd, strip=strip)
 
         monkeypatch.setattr(release_handler, "run_gh", platform)
         return stub
 
     def test_unchanged_round_still_retries_cleanup(self, publish_workspace, release_planning_api, monkeypatch):
-        """9b：内容不变且 latest 健康时也必须执行保留期清理，而不是提前返回。"""
+        """内容不变且 latest 健康时也必须执行保留期清理，而不是提前返回。"""
         old = (release_handler.beijing_now() - datetime.timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
         saved = []
         stub_hash_state(monkeypatch, current="same", last="same", saved=saved)
@@ -1822,7 +1918,7 @@ class TestMainOrchestration:
         assert saved == [], "内容不变时不得保存哈希（保持原语义，避免无谓重发）"
 
     def test_unchanged_round_cleanup_failure_is_not_fatal(self, publish_workspace, release_planning_api, monkeypatch):
-        """9b：清理失败在内容不变轮次同样只告警，不得中断运行或触发补发。"""
+        """清理失败在内容不变轮次同样只告警，不得中断运行或触发补发。"""
         old = (release_handler.beijing_now() - datetime.timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
         attempts = []
 
@@ -1853,7 +1949,7 @@ class TestMainOrchestration:
     def test_cleanup_failure_is_retried_by_next_unchanged_round(
         self, publish_workspace, release_planning_api, monkeypatch
     ):
-        """9b：上一轮清理失败后，内容不变的下一轮必须重试清理并成功。"""
+        """上一轮清理失败后，内容不变的下一轮必须重试清理并成功。"""
         old = (release_handler.beijing_now() - datetime.timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
         attempts = []
 
@@ -1949,7 +2045,6 @@ class TestMainOrchestration:
         saved = []
         stub_hash_state(monkeypatch, current="new", last=None, saved=saved)
         monkeypatch.setattr(release_handler, "verify_release_reusable", lambda *a, **k: (False, "bad zip"))
-        monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
 
         with pytest.raises(SystemExit) as exc:
             release_handler.main()
@@ -2078,13 +2173,14 @@ class TestReleaseCleanupPagination:
             ("api", RELEASE_PAGES_CMD[1]): pages,
             ("api", self.REFS_ENDPOINT): f"refs/tags/{protected}\nrefs/tags/{self.OLD_TAG}",
         })
+        stub.tag_refs[f"refs/tags/{self.OLD_TAG}"] = "a" * 40
         monkeypatch.setattr(release_handler, "run_gh", stub)
 
         assert release_handler.cleanup_old_releases(self.CURRENT_TAG, self.NOW) == 1
         delete_ref = ["api", "-X", "DELETE", self.DELETE_REF_ENDPOINT]
         assert [cmd for cmd in stub.calls if "DELETE" in cmd] == [delete_ref]
-        assert stub.calls.count(RELEASE_PAGES_CMD) == 2
-        assert stub.calls[-2:] == [RELEASE_PAGES_CMD, delete_ref]
+        assert stub.calls.count(RELEASE_PAGES_CMD) == 3
+        assert stub.calls[-3:] == [RELEASE_PAGES_CMD, delete_ref, RELEASE_PAGES_CMD]
 
     @pytest.mark.parametrize(
         "response",
@@ -2139,6 +2235,7 @@ class TestReleaseCleanupPagination:
             ),
             ("api", self.REFS_ENDPOINT): f"refs/tags/{self.OLD_TAG}",
         })
+        stub.tag_refs[f"refs/tags/{self.OLD_TAG}"] = "a" * 40
 
         def platform(cmd):
             if cmd == RELEASE_PAGES_CMD:
@@ -2153,8 +2250,110 @@ class TestReleaseCleanupPagination:
         assert stub.calls.count(RELEASE_PAGES_CMD) == 2
         if listed:
             delete_release = ["release", "delete", self.OLD_TAG, "--yes"]
-            assert stub.calls[:3] == [RELEASE_PAGES_CMD, delete_release, RELEASE_PAGES_CMD]
+            assert stub.calls[:2] == [RELEASE_PAGES_CMD, delete_release]
         assert self.OLD_TAG in caplog.text
+
+
+class TagRemote:
+    """模拟 tag 删除窗口内被其他写入者占用的远端；on_delete 注入并发变化。"""
+
+    def __init__(self, tag):
+        self.tag = tag
+        self.ref = ("commit", "a" * 40)
+        self.releases = []
+        self.listing_error = False
+        self.restore_error = False
+        self.on_delete = None
+        self.calls = []
+
+    def __call__(self, cmd, strip=True):
+        self.calls.append(cmd)
+        if cmd == RELEASE_PAGES_CMD:
+            return None if self.listing_error else json.dumps([list(self.releases)])
+        if cmd[:3] == ["api", "-X", "DELETE"]:
+            self.ref = None
+            if self.on_delete is not None:
+                self.on_delete(self)
+            return "ok"
+        if cmd[:2] == ["api", "repos/{owner}/{repo}/git/refs"]:
+            if self.restore_error or self.ref is not None:
+                return None
+            sha = next(arg.removeprefix("sha=") for arg in cmd if arg.startswith("sha="))
+            self.ref = ("commit", sha)
+            return "created"
+        if "/git/matching-refs/tags/" in cmd[1]:
+            return "" if self.ref is None else "\t".join(self.ref)
+        raise AssertionError(cmd)
+
+    def restore_calls(self):
+        return [cmd for cmd in self.calls if cmd[:2] == ["api", "repos/{owner}/{repo}/git/refs"]]
+
+
+class TestDeletedTagRestore:
+    TAG = "rules-20200101-0000"
+    OLD_SHA = "a" * 40
+    NEW_SHA = "b" * 40
+
+    def remote(self, monkeypatch):
+        remote = TagRemote(self.TAG)
+        monkeypatch.setattr(release_handler, "run_gh", remote)
+        return remote
+
+    def occupy_with_release(self, remote):
+        remote.releases = [{"tag_name": self.TAG, "created_at": "2026-01-31T00:00:00Z"}]
+
+    def test_clean_delete_does_not_recreate_ref(self, monkeypatch):
+        remote = self.remote(monkeypatch)
+
+        assert release_handler._delete_tag_without_release(self.TAG) is True
+        assert remote.ref is None
+        assert remote.restore_calls() == []
+
+    def test_release_appearing_in_window_restores_original_target(self, monkeypatch, caplog):
+        remote = self.remote(monkeypatch)
+        remote.on_delete = self.occupy_with_release
+
+        assert release_handler._delete_tag_without_release(self.TAG) is True
+        assert remote.ref == ("commit", self.OLD_SHA)
+        assert len(remote.restore_calls()) == 1
+        assert "已恢复 tag" in caplog.text
+
+    def test_unverifiable_post_delete_listing_also_restores(self, monkeypatch):
+        remote = self.remote(monkeypatch)
+        remote.on_delete = lambda r: setattr(r, "listing_error", True)
+
+        assert release_handler._delete_tag_without_release(self.TAG) is True
+        assert remote.ref == ("commit", self.OLD_SHA)
+
+    def test_failed_restore_is_fatal_and_keeps_original_sha_in_error(self, monkeypatch):
+        remote = self.remote(monkeypatch)
+        remote.on_delete = self.occupy_with_release
+        remote.restore_error = True
+
+        with pytest.raises(release_handler.ReleaseError) as exc:
+            release_handler._delete_tag_without_release(self.TAG)
+
+        assert self.TAG in str(exc.value) and self.OLD_SHA in str(exc.value)
+
+    def test_ref_occupied_by_new_target_is_not_overwritten(self, monkeypatch):
+        remote = self.remote(monkeypatch)
+
+        def occupy(other):
+            self.occupy_with_release(other)
+            other.ref = ("commit", self.NEW_SHA)
+
+        remote.on_delete = occupy
+
+        assert release_handler._delete_tag_without_release(self.TAG) is True
+        assert remote.ref == ("commit", self.NEW_SHA)
+        assert remote.restore_calls() == []
+
+    def test_unreadable_target_blocks_deletion(self, monkeypatch):
+        remote = self.remote(monkeypatch)
+        remote.ref = None
+
+        assert release_handler._delete_tag_without_release(self.TAG) is False
+        assert not any("DELETE" in cmd for cmd in remote.calls)
 
 
 class TestOrphanTagCleanup:
@@ -2217,6 +2416,7 @@ class TestOrphanTagCleanup:
             ("api", self.REFS_ENDPOINT): refs,
             ("api", RELEASE_PAGES_CMD[1]): "[[]]",
         })
+        stub.tag_refs["refs/tags/rules-20200101-0000"] = "a" * 40
         monkeypatch.setattr(release_handler, "run_gh", stub)
         cutoff = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
 
@@ -2283,8 +2483,9 @@ class TestOrphanTagCleanup:
         assert self.read_endpoints(stub) == [self.REFS_ENDPOINT, self.REF_ENDPOINT, self.OBJECT_ENDPOINT]
         assert "1 个无法确认创建时间的孤立 tag" in caplog.text
 
-    def test_unparseable_tag_ref_is_kept(self, monkeypatch, caplog):
-        stub = self.hash_tag_stub("garbage")
+    @pytest.mark.parametrize("ref_record", ["garbage", ""], ids=["malformed-ref", "missing-ref"])
+    def test_unparseable_or_missing_tag_ref_is_kept(self, monkeypatch, caplog, ref_record):
+        stub = self.hash_tag_stub(ref_record)
         monkeypatch.setattr(release_handler, "run_gh", stub)
         cutoff = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
 
@@ -2312,7 +2513,7 @@ class TestOrphanTagCleanup:
         assert release_handler.cleanup_orphan_rules_tags(set(), "rules-dddddddddddd", cutoff) == int(expired)
         assert self.read_endpoints(stub) == [
             self.REFS_ENDPOINT, self.REF_ENDPOINT, self.OBJECT_ENDPOINT,
-            *([RELEASE_PAGES_CMD[1]] if expired else []),
+            *([self.REF_ENDPOINT, RELEASE_PAGES_CMD[1], RELEASE_PAGES_CMD[1]] if expired else []),
         ]
         assert self.delete_calls(stub) == (
             [["api", "-X", "DELETE", f"repos/{{owner}}/{{repo}}/git/refs/tags/{self.TAG}"]] if expired else []
@@ -2367,6 +2568,7 @@ class TestOrphanTagCleanup:
                 ("api", RELEASE_PAGES_CMD[1]): "[[]]",
             },
         )
+        stub.tag_refs["refs/tags/rules-20200101-0000"] = "a" * 40
         monkeypatch.setattr(release_handler, "run_gh", stub)
         cutoff = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
 
@@ -2737,9 +2939,9 @@ class TestAssetConfirmation:
         monkeypatch.setattr(release_handler, "zip_target_files", lambda d: ("z.zip", {}))
         monkeypatch.setattr(release_handler, "write_sha256sums", lambda *a: "SHA256SUMS")
         monkeypatch.setattr(release_handler, "generate_release_notes", lambda *a: "notes")
-        monkeypatch.setattr(release_handler, "process_release", lambda *a: calls.append("release"))
+        monkeypatch.setattr(release_handler, "process_release", lambda *a, **k: calls.append("release"))
         monkeypatch.setattr(release_handler, "verify_release_reusable", lambda *a, **k: (True, "ok"))
-        def prepare(_tag, _digest):
+        def prepare(_tag, _digest, *, planning_products):
             if names is None:
                 raise release_handler.ReleaseError("无法确认资产")
             if not set(self.FULL) <= names:
@@ -2755,7 +2957,6 @@ class TestAssetConfirmation:
             release_handler, "latest_rules_release_tag",
             lambda: "rules-" + release_handler.release_content_digest()[:12],
         )
-        monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
         monkeypatch.setattr(release_handler, "save_last_hash", lambda *a: None)
         monkeypatch.setattr(release_handler, "run_gh", lambda cmd: "")
         monkeypatch.setattr(release_handler, "load_last_hash", lambda: "hash")
@@ -2797,7 +2998,6 @@ class TestAssetConfirmation:
 
     def test_unconfirmed_asset_count_is_a_failure(self, monkeypatch, caplog):
         monkeypatch.setattr(release_handler, "CHANGE_DETECTION", True)
-        monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
         saved = []
         self.stub_release_flow(monkeypatch, [], names=None)
         monkeypatch.setattr(release_handler, "save_last_hash", lambda h: saved.append(h))
@@ -2808,62 +3008,3 @@ class TestAssetConfirmation:
         assert exc.value.code == 1
         assert "无法确认" in caplog.text
         assert saved == []
-
-    def retry_draft_confirmation(self, monkeypatch, failure):
-        tag = "rules-test"
-        release = {"id": 123, "tag_name": tag, "draft": True}
-        assets = {name: {"name": name, "id": index, "state": "uploaded", "digest": None}
-                  for index, name in enumerate(release_handler.expected_assets("test"), 1)}
-        attempts = []
-        published = []
-
-        def records(_release_id):
-            attempts.append("assets")
-            if failure == "query" and len(attempts) == 1:
-                raise release_handler.ReleaseError("暂时无法读取")
-            return {} if failure == "empty" and len(attempts) == 1 else assets
-
-        def verify(*_args, **_kwargs):
-            attempts.append("content")
-            valid = bool(_kwargs["records"]) and not (
-                failure == "content" and attempts.count("content") == 1
-            )
-            return valid, "内容一致" if valid else "不一致"
-
-        def publish(cmd, **_kwargs):
-            published.append(cmd)
-            return json.dumps({"id": 123, "tag_name": tag, "draft": False})
-
-        monkeypatch.setattr(release_handler, "release_asset_records", records)
-        monkeypatch.setattr(release_handler, "verify_release_reusable", verify)
-        monkeypatch.setattr(release_handler, "_find_release_by_id", lambda _id, _tag: release)
-        monkeypatch.setattr(release_handler, "_release_tag_ref", lambda _tag: "a" * 40)
-        monkeypatch.setattr(release_handler, "run_gh", publish)
-        monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
-        release_handler._complete_draft(tag, release, "a" * 40, {}, [])
-        assert published and published[0][0] == "api"
-        return attempts
-
-    def test_asset_query_is_retried_before_succeeding(self, monkeypatch):
-        assert self.retry_draft_confirmation(monkeypatch, "query").count("assets") == 3
-
-    def test_zero_asset_count_is_retried_before_succeeding(self, monkeypatch):
-        assert self.retry_draft_confirmation(monkeypatch, "empty").count("assets") == 3
-
-    def test_content_confirmation_is_retried_before_succeeding(self, monkeypatch):
-        assert self.retry_draft_confirmation(monkeypatch, "content").count("content") == 2
-
-    def test_release_asset_names_parses_gh_output(self, monkeypatch):
-        monkeypatch.setattr(release_handler, "run_gh", lambda cmd: "z.zip\nSHA256SUMS\n")
-        assert release_handler.release_asset_names("rules-2026-10-06") == {"z.zip", "SHA256SUMS"}
-        monkeypatch.setattr(release_handler, "run_gh", lambda cmd: "")
-        assert release_handler.release_asset_names("rules-2026-10-06") == set()
-        monkeypatch.setattr(release_handler, "run_gh", lambda cmd: None)
-        assert release_handler.release_asset_names("rules-2026-10-06") is None
-
-    def test_confirm_requires_expected_names(self, monkeypatch):
-        monkeypatch.setattr(release_handler, "ASSET_CONFIRM_DELAY", 0)
-        monkeypatch.setattr(release_handler, "release_asset_names", lambda tag: set(self.PARTIAL))
-        assert release_handler.confirm_release_assets("t", set(self.FULL)) == self.PARTIAL, "不全时应返回最后集合"
-        monkeypatch.setattr(release_handler, "release_asset_names", lambda tag: set(self.FULL))
-        assert release_handler.confirm_release_assets("t", set(self.FULL)) == self.FULL

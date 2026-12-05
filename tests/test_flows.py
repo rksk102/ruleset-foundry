@@ -1,4 +1,4 @@
-"""进程内驱动 main() 与 convert_mrs.main()：补上编排路径的覆盖（T-1）。"""
+"""进程内驱动 main() 与 convert_mrs.main()：补上编排路径的覆盖。"""
 
 import base64
 import hashlib

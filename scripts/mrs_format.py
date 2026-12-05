@@ -334,7 +334,7 @@ def _merge_ranges(ranges):
 
 
 def verify_product_pair(txt_path, mrs_path, behavior, *, forbid_default_route=False):
-    """发布预检可拒绝整族覆盖，包括由多条 CIDR 组成的覆盖。"""
+    """校验 TXT 与 MRS 的路径配对、规则语义及可选的默认路由限制；解析失败即拒绝。"""
     try:
         lines = Path(txt_path).read_text(encoding="utf-8").splitlines()
     except UnicodeError as exc:
