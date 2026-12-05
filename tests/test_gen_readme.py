@@ -61,7 +61,7 @@ class TestScanFiles:
         assert [os.path.relpath(f, tmp_path).replace(os.sep, "/") for f in found] == ["a/x.txt", "b/y.txt"]
 
     def test_sort_key_is_posix_relative_path(self, tmp_path):
-        # "a/b.txt" 与 "a0.txt" 在 Windows（\>0）与 Linux（/<0）下默认排序相反；POSIX 键保证一致
+        # "a/b.txt" 与 "a0.txt" 在 Windows（"\\" 大于 "0"）与 Linux（"/" 小于 "0"）下排序相反；POSIX 键保证一致
         write(tmp_path / "a0.txt", "x")
         write(tmp_path / "a" / "b.txt", "y")
         found = gen_readme.scan_files(str(tmp_path), ".txt")

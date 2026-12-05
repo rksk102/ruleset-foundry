@@ -979,7 +979,7 @@ def _complete_unchanged_round(checkout, built, reconciled, bin_dir):
 def test_unchanged_success_advances_generation_before_an_old_publish_retry(generation_checkout, monkeypatch):
     origin, checkout, built, reconciled, bin_dir = generation_checkout
 
-    # Run 13 had a successful build of B and failed before publishing. Run 14 is still pending.
+    # Run 13 成功构建 B 但在发布前失败；Run 14 尚未执行。
     retry = _run_publish_guard(checkout, built, "13", monkeypatch)
     assert retry.returncode == 0, retry.stderr
     assert retry.stdout.strip() == reconciled

@@ -857,7 +857,7 @@ def process_group(group, raw_by_index, err_by_index=None, write_root=None):
 
     if not all_lines:
         if not errors["parse"] and not errors["download"]:
-            # 所有成员都是空响应：raw 为空时报一次汇总错误，避免静默通过
+            # 没有可发布行且未记录错误时汇总报一次，避免空结果静默通过
             if contributing:
                 label = contributing[0]
             elif group["members"]:

@@ -329,7 +329,7 @@ def _validate_merges(merges):
 
 
 def select_quickstart_tasks(merges, references):
-    """合并任务须先校验输出路径唯一性。"""
+    """按 quickstart 引用选取各策略的合并任务；引用缺失或与策略不匹配时失败。"""
     missing = [strategy for strategy in QUICKSTART_STRATEGIES if strategy not in references]
     if missing:
         raise ConfigError("quickstart 缺少快速开始所需策略: " + ", ".join(missing))
