@@ -3,6 +3,17 @@ base_branch: main
 allowed_authors:
   - app/dependabot
   - dependabot[bot]
+automation_actor: app/ruleset-deps-merger[bot]
+automation_prs:
+  - head_branch: automation/release-state
+    group: release-state
+    allowed_paths:
+      - README.md
+      - state/release.sha256
+  - head_branch: automation/mihomo-kernel
+    group: mihomo-kernel
+    allowed_paths:
+      - config.yaml
 allowed_groups:
   - python-dependencies
   - python-dependencies-major

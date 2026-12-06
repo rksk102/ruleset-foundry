@@ -13,6 +13,8 @@ on:  # zizmor: ignore[dangerous-triggers] 仅执行 main 代码并通过 App API
       - 'dependabot/**/github-actions-[0-9a-f]+'
       - 'dependabot/**/github-actions-major'
       - 'dependabot/**/github-actions-major-[0-9a-f]+'
+      - 'automation/release-state'
+      - 'automation/mihomo-kernel'
   workflow_dispatch:
     inputs:
       pr_number:
@@ -42,7 +44,8 @@ jobs:
       (github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
-       github.event.workflow_run.actor.login == 'dependabot[bot]')
+       (github.event.workflow_run.actor.login == 'dependabot[bot]' ||
+        github.event.workflow_run.actor.login == 'ruleset-deps-merger[bot]'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -68,7 +71,7 @@ jobs:
           permission-pull-requests: write
           permission-checks: read
           permission-actions: read
-      - name: 评估并合并符合条件的 Dependabot PR
+      - name: 评估并合并符合条件的自动化 PR
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number || inputs.pr_number }}

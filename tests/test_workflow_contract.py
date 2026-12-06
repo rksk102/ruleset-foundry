@@ -430,11 +430,11 @@ def test_dependency_merge_has_single_writer_and_main_only_execution():
     checkout = workflow["jobs"]["merge"]["steps"][0]
     assert checkout["with"] == {"ref": "main", "persist-credentials": False}
     run = workflow["jobs"]["merge"]["steps"][-1]["run"]
-    assert "--auto" not in run
+    assert "gh pr merge" not in run
     assert "--admin" not in run
 
 
-def test_dependency_merge_only_subscribes_to_allowed_dependabot_groups():
+def test_dependency_merge_only_subscribes_to_allowed_dependabot_groups_and_automation_prs():
     workflow = load_workflow("dependency-merge.yml")
     trigger = workflow[True]["workflow_run"]
     assert trigger["types"] == ["completed"]
@@ -443,9 +443,10 @@ def test_dependency_merge_only_subscribes_to_allowed_dependabot_groups():
         pattern
         for group in allowed_groups
         for pattern in (f"dependabot/**/{group}", f"dependabot/**/{group}-[0-9a-f]+")
-    }
+    } | {"automation/release-state", "automation/mihomo-kernel"}
     assert "github.event.workflow_run.head_repository.full_name == github.repository" in workflow["jobs"]["merge"]["if"]
     assert "github.event.workflow_run.actor.login == 'dependabot[bot]'" in workflow["jobs"]["merge"]["if"]
+    assert "github.event.workflow_run.actor.login == 'ruleset-deps-merger[bot]'" in workflow["jobs"]["merge"]["if"]
     assert workflow["name"] == "ruleset-deps-merger"
     assert next(
         step for step in workflow["jobs"]["merge"]["steps"] if step.get("id") == "app-token"
@@ -1097,7 +1098,11 @@ def test_rebase_uses_main_oid_verified_by_the_original_checkout_guard():
     pinned = script.index('BASE=$(git rev-parse --verify FETCH_HEAD)', fetch)
     guard = script.index('PUBLISH_EXPECTED_MAIN_OID="$BASE" python scripts/publish_guard.py', pinned)
     rebase = script.index('git rebase --onto "$BASE" "$GITHUB_SHA"', guard)
-    assert rebase < script.index('git push origin "HEAD:refs/heads/${REF_NAME}"', rebase)
+    publish = script.index("python scripts/automation_pr.py", rebase)
+    assert rebase < publish
+    assert "--head-branch automation/release-state" in script[publish:]
+    assert 'git push origin "HEAD:refs/heads/${REF_NAME}"' not in script
+    assert "[skip ci]" not in script
 
 
 def test_publish_state_step_replays_only_generated_commit_in_shallow_clone(work_dir):
@@ -1127,15 +1132,72 @@ def test_publish_state_step_replays_only_generated_commit_in_shallow_clone(work_
     (checkout / "state" / "release.sha256").write_text("new state\n", encoding="utf-8")
 
     step = _step(load_workflow("pipeline.yml")["jobs"]["publish"], "提交 README 与发布状态")
+    bin_dir = work_dir / "bin"
+    bin_dir.mkdir()
+    uv = bin_dir / "uv"
+    uv.write_text(
+        '#!/usr/bin/env bash\nprintf "%s\\n" "$*" > "$UV_LOG"\n',
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+    uv_log = work_dir / "uv.log"
     result = subprocess.run(
         ["bash", "-c", step["run"]], cwd=checkout, capture_output=True, text=True,
-        env={**os.environ, "GITHUB_SHA": built, "REF_NAME": "main", "EXPECTED_BASE": base},
+        env={
+            **os.environ, "GITHUB_SHA": built, "REF_NAME": "main", "EXPECTED_BASE": base,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "UV_LOG": str(uv_log),
+            "PR_BODY": "test", "GH_TOKEN": "token", "REPOSITORY": "owner/repo",
+        },
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert _git(origin, "rev-parse", "main^") == base
-    assert _git(origin, "show", "main:README.md") == "newer readme"
-    assert _git(origin, "show", "main:state/release.sha256") == "new state"
+    assert _git(origin, "rev-parse", "main") == base
+    assert _git(checkout, "rev-parse", "HEAD^") == base
+    assert _git(checkout, "show", "HEAD:README.md") == "newer readme"
+    assert _git(checkout, "show", "HEAD:state/release.sha256") == "new state"
+    invocation = uv_log.read_text(encoding="utf-8")
+    assert "--publish" in invocation
+    assert f"--expected-base {base}" in invocation
+    assert "--head-branch automation/release-state" in invocation
+
+
+def test_main_state_changes_use_app_backed_auto_merge_prs_with_open_pr_guards():
+    cases = (
+        ("pipeline.yml", "publish", "提交 README 与发布状态", "automation/release-state", "README.md"),
+        ("kernel-bump.yml", "commit", "提交并推送", "automation/mihomo-kernel", "config.yaml"),
+    )
+    for workflow_name, job_name, step_name, branch, allowed_path in cases:
+        workflow = load_workflow(workflow_name)
+        job = workflow["jobs"][job_name]
+        script = _step(job, step_name)["run"]
+        token = next(step for step in job["steps"] if step.get("id") == "app-token")
+        assert token["with"]["permission-contents"] == "write"
+        assert token["with"]["permission-pull-requests"] == "write"
+        assert _step(job, step_name)["env"]["GH_TOKEN"] == "${{ steps.app-token.outputs.token }}"
+        assert "python scripts/automation_pr.py" in script
+        assert "--publish" in script
+        assert f"--head-branch {branch}" in script
+        assert f"--path {allowed_path}" in script
+        assert "refs/heads/${REF_NAME}" not in script
+        assert "git push" not in script
+        if workflow_name == "pipeline.yml":
+            guard_job = workflow["jobs"]["publish"]
+            guard = next(
+                step for step in guard_job["steps"]
+                if "--check-only" in step.get("run", "") and branch in step["run"]
+            )
+            guard_index = guard_job["steps"].index(guard)
+            assert guard_index < guard_job["steps"].index(_step(guard_job, "发布规则产物到 artifacts 分支"))
+            assert guard_index < guard_job["steps"].index(_step(guard_job, "发布 Release"))
+        else:
+            guard_job = workflow["jobs"]["prepare"]
+            guard = next(
+                step for step in guard_job["steps"]
+                if "--check-only" in step.get("run", "") and branch in step["run"]
+            )
+            assert "prepare" in job["needs"]
+            assert guard_job["steps"].index(guard) < guard_job["steps"].index(_step(guard_job, "检查并升级内核钉扎"))
+        assert guard["env"]["GH_TOKEN"] == "${{ github.token }}"
 
 
 def test_publish_force_push_uses_current_guard_lease():

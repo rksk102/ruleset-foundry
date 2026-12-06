@@ -17,6 +17,9 @@ jobs:
     name: "校验内核并产出钉扎值"
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       changed: ${{ steps.bump.outputs.changed }}
       tag: ${{ steps.metadata.outputs.tag }}
@@ -30,6 +33,15 @@ jobs:
         uses: ./.github/actions/setup-python-env
         with:
           runtime-only: 'true'
+      - name: 检查待合并内核升级 PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          uv run --no-sync python scripts/automation_pr.py
+          --check-only
+          --repository "${{ github.repository }}"
+          --base-branch main
+          --head-branch automation/mihomo-kernel
       - name: 检查并升级内核钉扎
         id: bump
         env:
@@ -192,9 +204,11 @@ jobs:
     needs: [prepare, validate_arm64, validate_amd64]
     if: needs.prepare.outputs.changed == 'true' && needs.validate_arm64.result == 'success' && needs.validate_amd64.result == 'success' && (github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     permissions:
-        contents: write  # 需要推送更新后的 config.yaml
+      contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1 # zizmor: ignore[artipacked] 需要凭据推送 config.yaml
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: 安装 Python 环境
         uses: ./.github/actions/setup-python-env
         with:
@@ -210,10 +224,28 @@ jobs:
           --tag "$TAG"
           --kernel-sha256 "$KERNEL_SHA256"
           --kernel-sha256-arm64 "$KERNEL_SHA256_ARM64"
+      - name: 生成 ruleset-deps-merger 安装令牌
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          client-id: ${{ vars.DEPS_MERGER_CLIENT_ID }}
+          private-key: ${{ secrets.DEPS_MERGER_PRIVATE_KEY }}
+          owner: rksk102
+          repositories: ruleset-foundry
+          permission-contents: write
+          permission-pull-requests: write
+          permission-checks: read
+          permission-actions: read
       - name: 提交并推送
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           REF_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_BODY: |
+            由默认分支内核升级工作流生成，仅更新 config.yaml；AMD64 与 ARM64 内核均已验证。
+
+            Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -224,8 +256,18 @@ jobs:
             exit 0
           fi
           git commit -m "chore: mihomo 内核升级到 ${TAG}"
-          git pull --rebase origin "${REF_NAME}"
-          git push
+          git fetch --no-tags origin "${REF_NAME}"
+          BASE=$(git rev-parse --verify FETCH_HEAD)
+          git rebase --onto "$BASE" "$GITHUB_SHA"
+          uv run --no-sync python scripts/automation_pr.py \
+            --publish \
+            --repository "$REPOSITORY" \
+            --base-branch "${REF_NAME}" \
+            --head-branch automation/mihomo-kernel \
+            --expected-base "$BASE" \
+            --path config.yaml \
+            --title "chore: mihomo 内核升级到 ${TAG}" \
+            --body "$PR_BODY"
 
   notify-on-failure:
     name: "失败告警"

@@ -164,13 +164,23 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     permissions:
       actions: read  # 复核首次发布所用的成功构建
-      contents: write  # 需要推送 artifacts 分支、README 与 state/release.sha256
+      contents: write  # 需要推送 artifacts 分支；main 状态改由独立 PR 合入
+      pull-requests: read  # 发布前确认上一轮状态 PR 已结束
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1 # zizmor: ignore[artipacked] 需要凭据推送 README/state
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1 # zizmor: ignore[artipacked] 需要凭据推送 artifacts
       - name: 安装 Python 环境
         uses: ./.github/actions/setup-python-env
         with:
           runtime-only: 'true'
+      - name: 检查待合并发布状态 PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          uv run --no-sync python scripts/automation_pr.py
+          --check-only
+          --repository "${{ github.repository }}"
+          --base-branch main
+          --head-branch automation/release-state
       - name: 解析产物目录
         id: product-paths
         env:
@@ -368,11 +378,30 @@ jobs:
           FORCE_RELEASE: ${{ steps.product-state.outputs.force_release }}
           PUBLISH_EXPECTED_ARTIFACTS_OID: ${{ steps.publish-products.outputs.oid || steps.publish-guard.outputs.oid }}
         run: python scripts/release_handler.py
+      - name: 生成 ruleset-deps-merger 安装令牌
+        id: app-token
+        if: ${{ steps.release.outcome == 'success' || inputs.skip_release == true }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          client-id: ${{ vars.DEPS_MERGER_CLIENT_ID }}
+          private-key: ${{ secrets.DEPS_MERGER_PRIVATE_KEY }}
+          owner: rksk102
+          repositories: ruleset-foundry
+          permission-contents: write
+          permission-pull-requests: write
+          permission-checks: read
+          permission-actions: read
       - name: 提交 README 与发布状态
         if: ${{ steps.release.outcome == 'success' || inputs.skip_release == true }}
         env:
           REF_NAME: ${{ github.ref_name }}
           PUBLISH_EXPECTED_ARTIFACTS_OID: ${{ steps.publish-products.outputs.oid || steps.publish-guard.outputs.oid }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_BODY: |
+            由默认分支规则构建流水线在 Release 确认后生成，仅更新 README.md 和 state/release.sha256。
+
+            Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           # 主工作区始终停留在触发分支上（产物提交已在独立 worktree 完成），
@@ -386,13 +415,22 @@ jobs:
           if git diff --cached --quiet; then
             echo "README/发布状态无变化"
           else
-            git commit -m "chore: 更新发布哈希 [skip ci]"
+            git commit -m "chore: 更新发布状态"
             git fetch --no-tags origin "${REF_NAME}"
             BASE=$(git rev-parse --verify FETCH_HEAD)
             PUBLISH_EXPECTED_MAIN_OID="$BASE" python scripts/publish_guard.py
             # 浅历史可能隐藏共同祖先，只重放构建提交之后生成的状态提交。
             git rebase --onto "$BASE" "$GITHUB_SHA"
-            git push origin "HEAD:refs/heads/${REF_NAME}"
+            uv run --no-sync python scripts/automation_pr.py \
+              --publish \
+              --repository "$REPOSITORY" \
+              --base-branch "${REF_NAME}" \
+              --head-branch automation/release-state \
+              --expected-base "$BASE" \
+              --path README.md \
+              --path state/release.sha256 \
+              --title "chore: 更新发布状态" \
+              --body "$PR_BODY"
           fi
       - name: 推进已确认发布代次
         if: ${{ (steps.release.outcome == 'success' || inputs.skip_release == true) && steps.product-state.outputs.changed == 'false' }}
