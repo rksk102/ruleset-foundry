@@ -71,7 +71,7 @@ jobs:
           permission-pull-requests: write
           permission-checks: read
           permission-actions: read
-      - name: 评估并登记符合条件的自动化 PR
+      - name: 评估并合并符合条件的自动化 PR
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number || inputs.pr_number }}

@@ -17,7 +17,7 @@ CONFIG_DATA = {
     "repository": REPO,
     "base_branch": "main",
     "allowed_authors": ["app/dependabot", "dependabot[bot]"],
-    "automation_actor": "ruleset-deps-merger[bot]",
+    "automation_actor": "app/ruleset-deps-merger[bot]",
     "automation_prs": [
         {
             "head_branch": "automation/release-state",
@@ -268,13 +268,13 @@ class FakeGh:
         sha = _flag(cmd, "--match-head-commit")
         if pr["headRefOid"] != sha:
             raise dm.GhError(f"match-head-commit 不匹配: {sha} != {pr['headRefOid']}")
-        assert "--auto" in cmd
-        pr["autoMergeRequest"] = {
-            "enabledBy": {"login": "ruleset-deps-merger[bot]"},
-            "mergeMethod": "MERGE",
-        }
-        if self.auto_merge_pending:
-            return ""
+        if "--auto" in cmd:
+            pr["autoMergeRequest"] = {
+                "enabledBy": {"login": "app/ruleset-deps-merger[bot]"},
+                "mergeMethod": "MERGE",
+            }
+            if self.auto_merge_pending:
+                return ""
         pr["state"] = "MERGED"
         pr["mergeCommit"] = {"oid": "c" * 40}
         return ""
@@ -376,7 +376,7 @@ def test_unknown_mergeable_is_delegated_to_native_auto_merge_after_ci_verificati
 
 def test_own_auto_merge_request_is_idempotent_after_revalidation():
     pr = make_pr(autoMergeRequest={
-        "enabledBy": {"login": "ruleset-deps-merger[bot]"},
+        "enabledBy": {"login": "app/ruleset-deps-merger[bot]"},
         "mergeMethod": "MERGE",
     })
 
@@ -390,7 +390,7 @@ def test_own_auto_merge_request_is_idempotent_after_revalidation():
 
 def own_request():
     return {
-        "enabledBy": {"login": "ruleset-deps-merger[bot]"},
+        "enabledBy": {"login": "app/ruleset-deps-merger[bot]"},
         "mergeMethod": "MERGE",
     }
 
@@ -447,6 +447,70 @@ def test_automation_files_are_bound_to_captured_base_and_head_commits():
     assert len(compare) == 1
     assert compare[0][1] == f"repos/{REPO}/compare/{BASE_SHA}...{SHA}"
     assert not [call for call in fake.calls if call[:2] == ["pr", "diff"]]
+
+
+def test_gh_bot_author_and_auto_merge_actor_use_the_same_allowlist_identity():
+    pr = make_pr(
+        headRefName="automation/release-state",
+        author={"login": "app/ruleset-deps-merger[bot]"},
+        autoMergeRequest=own_request(),
+    )
+    fake = FakeGh([pr], changed_files={SHA: ["README.md"]})
+
+    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
+
+    assert decision.auto_merge_enabled is True
+    assert merge_calls(fake) == []
+
+
+def test_renamed_file_checks_both_old_and_new_paths():
+    allowed = dm.parse_config({
+        **copy.deepcopy(CONFIG_DATA),
+        "automation_prs": [{
+            "head_branch": "automation/release-state",
+            "group": "release-state",
+            "allowed_paths": ["README.md", "state/release.sha256"],
+        }],
+    })
+    gh = dm.Gh(REPO, runner=lambda cmd: json.dumps([{
+        "base_commit": {"sha": BASE_SHA},
+        "merge_base_commit": {"sha": BASE_SHA},
+        "files": [{
+            "status": "renamed",
+            "filename": "state/release.sha256",
+            "previous_filename": "config.yaml",
+        }],
+    }]))
+
+    decision = dm.evaluate_pr(
+        make_pr(
+            headRefName="automation/release-state",
+            author={"login": "app/ruleset-deps-merger[bot]"},
+        ),
+        allowed,
+        load_changed_files=lambda: gh.changed_files(BASE_SHA, SHA),
+    )
+
+    assert decision.kind == dm.BLOCK_KIND
+    assert "白名单" in decision.reason
+
+
+def test_compare_accepts_later_pages_without_file_entries():
+    responses = iter([
+        [{
+            "base_commit": {"sha": BASE_SHA},
+            "merge_base_commit": {"sha": BASE_SHA},
+            "files": [{"filename": "README.md"}],
+        }],
+        [{
+            "base_commit": {"sha": BASE_SHA},
+            "merge_base_commit": {"sha": BASE_SHA},
+        }],
+    ])
+
+    files = dm.Gh(REPO, runner=lambda cmd: json.dumps(next(responses))).changed_files(BASE_SHA, SHA)
+
+    assert files == ("README.md",)
 
 
 def test_automation_compare_with_moved_base_is_rejected():
@@ -944,19 +1008,21 @@ def test_trusted_automation_pr_uses_its_own_actor_and_file_policy():
     )
     fake = FakeGh([pr], changed_files={SHA: ["README.md", "state/release.sha256"]})
 
-    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=True)
+    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
 
     assert decision.kind == dm.MERGE_KIND
+    assert decision.merged is True
+    assert decision.auto_merge_enabled is False
     assert decision.group == "release-state"
     compare = [call for call in fake.calls if call[0] == "api" and "/compare/" in call[1]]
     assert len(compare) == 1
-    assert merge_calls(fake) == []
+    assert merge_calls(fake) == [["pr", "merge", "40", "--repo", REPO, "--merge", "--match-head-commit", SHA]]
 
 
 def test_automation_pr_with_unexpected_file_is_blocked_before_ci_or_merge():
     pr = make_pr(
         headRefName="automation/release-state",
-        author={"login": "ruleset-deps-merger[bot]"},
+        author={"login": "app/ruleset-deps-merger[bot]"},
     )
     fake = FakeGh([pr], changed_files={SHA: ["README.md", "config.yaml"]})
 
@@ -977,6 +1043,35 @@ def test_dependabot_actor_cannot_use_an_internal_automation_branch():
     assert decision.kind == dm.BLOCK_KIND
     assert "自动化 PR 作者" in decision.reason
     assert not [call for call in fake.calls if call[:2] == ["pr", "diff"]]
+
+
+def test_internal_automation_pr_does_not_leave_async_auto_merge_waiting():
+    pr = make_pr(
+        headRefName="automation/mihomo-kernel",
+        author={"login": "app/ruleset-deps-merger[bot]"},
+    )
+    fake = FakeGh([pr], auto_merge_pending=True, changed_files={SHA: ["config.yaml"]})
+
+    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
+
+    assert decision.merged is True
+    assert fake.prs[40]["state"] == "MERGED"
+    assert "--auto" not in merge_calls(fake)[0]
+    assert fake.prs[40]["autoMergeRequest"] is None
+
+
+def test_internal_automation_pr_waits_for_real_mergeability_before_direct_merge():
+    pr = make_pr(
+        headRefName="automation/release-state",
+        author={"login": "app/ruleset-deps-merger[bot]"},
+        mergeable="UNKNOWN",
+    )
+    fake = FakeGh([pr], changed_files={SHA: ["README.md"]})
+
+    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
+
+    assert decision.kind == dm.WAIT_KIND
+    assert merge_calls(fake) == []
 
 
 def test_already_merged_pr_is_idempotent_success():
