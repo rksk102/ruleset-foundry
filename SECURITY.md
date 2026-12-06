@@ -30,8 +30,9 @@
   仅允许配置中的分组在精确 HEAD SHA 和全部必需检查通过后登记，最终合并仍受 `main` 服务端
   ruleset 约束。策略判定阻塞或等待时会撤销本 App 已登记的请求；发布状态与内核 PR 的文件白名单
   基于捕获的 base/head 提交比较（包括重命名源路径），并采用一次性合并，避免后续 HEAD 继承异步
-  auto-merge 授权。Bot 不执行 PR 分支代码，不具有 ruleset bypass 或 Administration 权限；
-  私钥只保存在仓库 Secret 中，可暂停 installation 回滚。
+  auto-merge 授权。内部 PR 先撤销本 App 的旧登记，不支持 merge queue；`mergeable=UNKNOWN` 仅做有界
+  重读。Bot 不执行 PR 分支代码，不具有 ruleset bypass 或 Administration 权限；私钥只保存在仓库
+  Secret 中，可暂停 installation 回滚。
 - 第三方 GitHub Actions 均按 commit SHA 固定。
 
 ## 报告漏洞

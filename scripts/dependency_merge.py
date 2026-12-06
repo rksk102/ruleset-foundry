@@ -1,16 +1,8 @@
 #!/usr/bin/env python3
 """Dependabot 的原生 auto-merge 与受控内部 PR 的精确 HEAD 合并。
 
-判定与执行边界：
-
-- Dependabot 使用 ``--auto``；内部 PR 通过后立即合并，不留下可被后续 HEAD 继承的异步授权；
-- 所有 gh 调用都经过可替换 runner，测试注入假 runner，不访问网络；
-- ``statusCheckRollup`` 用于观察状态；必需 CI 另经 REST 核验 Actions App、精确 PR/head 与同一 CI attempt，
-  ``--match-head-commit`` 负责兜底读取与合并之间的 head 漂移；
-- 已 MERGED 或本 App 已登记同一合并策略视为幂等成功；登记后回读确认 MERGED 或有效请求。
-- 阻塞或等待时撤销本 App 已登记的原生 auto-merge 请求，避免策略失效后 GitHub 仍执行合并；
-  内部自动化 PR 的文件白名单基于捕获的 base/head 提交比较，不信任按 PR 编号读取的浮动差异。
-- 单次事件只评估一次；等待、阻塞或错误均返回，不做睡眠重评或定时补扫。
+Dependabot 保留异步授权；内部 PR 先撤销旧授权再合并，不信任浮动差异。
+CI 必须绑定精确 HEAD、同一可信 run 和 attempt。内部 PR 对 mergeable=UNKNOWN 有界重读。
 
 退出码：0 = merge/wait/block；1 = 配置、API 或合并错误（reconcile 中单个 PR 出错
 会继续处理其余 PR，最后仍以 1 退出）。
@@ -22,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -66,10 +59,11 @@ PR_VIEW_FIELDS = (
     "autoMergeRequest",
     "mergeable",
     "reviewDecision",
+    "isMergeQueueEnabled",
     "statusCheckRollup",
     "url",
 )
-# AI 审查只提供参考意见，不参与判定或摘要；显式配置时仍按配置处理。
+# 辅助检查默认不参与合并判定；显式配置时仍按配置处理。
 IGNORED_AI_CHECKS = frozenset(
     {
         "coderabbit",
@@ -89,6 +83,8 @@ IGNORED_AI_CHECKS = frozenset(
 CHECK_SEVERITY = {"success": 0, "neutral": 1, "skipped": 2, "pending": 3, "failure": 4}
 GITHUB_ACTIONS_APP_ID = 15368
 CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
+AUTOMATION_UNKNOWN_ATTEMPTS = 3
+AUTOMATION_UNKNOWN_DELAY = 2
 DECISION_LABELS = {MERGE_KIND: "自动合并", WAIT_KIND: "等待", BLOCK_KIND: "阻塞", ERROR_KIND: "错误"}
 
 
@@ -519,7 +515,7 @@ def _entry_state(entry):
 
 
 def rollup_states(rollup, config):
-    """收集检查状态；未配置的检查与忽略的 AI 审查检查不参与判定。"""
+    """收集检查状态；未配置的检查与忽略项不参与判定。"""
     configured = config.configured_check_names
     states = {}
     for entry in rollup or []:
@@ -787,7 +783,7 @@ def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None, load_changed
         return decide(check_kind, check_reason)
     if source_reason:
         return decide(WAIT_KIND, source_reason)
-    if own_auto_merge:
+    if own_auto_merge and automation is None:
         return decide(
             MERGE_KIND, f"本 App 已为 head {head_sha} 登记原生 auto-merge，等待 GitHub 合并",
             head_branch=branch, base_branch=config.base_branch, group=group,
@@ -810,7 +806,54 @@ def _confirmed_auto_merge(fresh, head_sha):
     return isinstance(enabled_by, dict) and enabled_by.get("login") in BOT_ACTORS
 
 
+def _automation_decision(gh, config, pr, expected_sha):
+    if pr.get("isMergeQueueEnabled"):
+        return Decision(
+            kind=BLOCK_KIND, reason="目标分支启用了 merge queue，不支持内部 PR 同步合并",
+            pr_number=pr.get("number"), head_sha=pr.get("headRefOid"), automation=True,
+        )
+    for attempt in range(AUTOMATION_UNKNOWN_ATTEMPTS):
+        current_pr = pr
+        decision = evaluate_pr(
+            current_pr, config, expected_sha=expected_sha,
+            load_checks=lambda current_pr=current_pr: _load_verified_checks(gh, config, current_pr),
+            load_changed_files=lambda current_pr=current_pr: gh.changed_files(
+                current_pr.get("baseRefOid"), current_pr.get("headRefOid")
+            ),
+        )
+        if decision.kind != WAIT_KIND or pr.get("mergeable") != "UNKNOWN":
+            return decision
+        if attempt + 1 < AUTOMATION_UNKNOWN_ATTEMPTS:
+            info(f"PR #{decision.pr_number} 的 mergeable 仍为 UNKNOWN，进行有界重读")
+            time.sleep(AUTOMATION_UNKNOWN_DELAY)
+            pr = gh.view_pr(decision.pr_number)
+    return decision
+
+
+def _revoke_own_auto_merge(gh, pr, expected_sha=None):
+    if not _confirmed_auto_merge(pr, pr.get("headRefOid")):
+        return False
+    gh.disable_auto_merge(pr["number"])
+    fresh = gh.view_pr(pr["number"])
+    if fresh.get("autoMergeRequest") is not None:
+        raise GhError(f"PR #{pr['number']} 的 auto-merge 撤销未生效")
+    if expected_sha is not None and fresh.get("headRefOid") != expected_sha:
+        raise GhError(f"PR #{pr['number']} 撤销后 HEAD 已变化，拒绝合并")
+    return True
+
+
 def merge_and_confirm(gh, decision):
+    if decision.automation:
+        pr = gh.view_pr(decision.pr_number)
+        if pr.get("isMergeQueueEnabled"):
+            raise GhError(f"内部 PR #{decision.pr_number} 的目标分支启用了 merge queue，不支持同步合并")
+        _revoke_own_auto_merge(gh, pr, expected_sha=decision.head_sha)
+        gh.merge_pr(decision.pr_number, decision.head_sha)
+        fresh = gh.view_pr(decision.pr_number)
+        if fresh.get("state") != "MERGED" or fresh.get("headRefOid") != decision.head_sha:
+            raise GhError(f"内部 PR #{decision.pr_number} 一次性合并后未确认精确 HEAD 的 MERGED")
+        decision.merged = True
+        return
     try:
         gh.merge_pr(decision.pr_number, decision.head_sha, auto=not decision.automation)
     except GhError:
@@ -861,10 +904,13 @@ def _load_verified_checks(gh, config, pr):
 
 
 def process_pr(gh, config, pr, expected_sha=None, dry_run=False):
-    decision = evaluate_pr(
-        pr, config, expected_sha=expected_sha, load_checks=lambda: _load_verified_checks(gh, config, pr),
-        load_changed_files=lambda: gh.changed_files(pr.get("baseRefOid"), pr.get("headRefOid")),
-    )
+    automation = next((policy for policy in config.automation_prs if policy.head_branch == pr.get("headRefName")), None)
+    if automation is not None:
+        decision = _automation_decision(gh, config, pr, expected_sha)
+    else:
+        decision = evaluate_pr(
+            pr, config, expected_sha=expected_sha, load_checks=lambda: _load_verified_checks(gh, config, pr),
+        )
     if decision.kind in (BLOCK_KIND, WAIT_KIND) and _confirmed_auto_merge(pr, decision.head_sha) and not dry_run:
         try:
             gh.disable_auto_merge(decision.pr_number)

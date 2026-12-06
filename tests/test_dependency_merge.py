@@ -73,7 +73,7 @@ def default_checks():
     entries.append(check("Analyze (python)"))
     entries.append(check("Analyze (actions)"))
     entries.append(check("CodeQL", conclusion="SKIPPED"))
-    # 审查类机器人失败不应影响合并。
+    # 辅助检查失败不参与合并判定。
     entries.append(check("CodeRabbit", conclusion="FAILURE"))
     return entries
 
@@ -92,6 +92,7 @@ def make_pr(number=40, **overrides):
         "baseRefOid": BASE_SHA,
         "autoMergeRequest": None,
         "mergeable": "MERGEABLE",
+        "isMergeQueueEnabled": False,
         "reviewDecision": None,
         "statusCheckRollup": [
             {
@@ -459,8 +460,13 @@ def test_gh_bot_author_and_auto_merge_actor_use_the_same_allowlist_identity():
 
     decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
 
-    assert decision.auto_merge_enabled is True
-    assert merge_calls(fake) == []
+    assert decision.auto_merge_enabled is False
+    assert decision.merged is True
+    assert fake.prs[40]["autoMergeRequest"] is None
+    assert merge_calls(fake) == [
+        ["pr", "merge", "40", "--repo", REPO, "--disable-auto"],
+        ["pr", "merge", "40", "--repo", REPO, "--merge", "--match-head-commit", SHA],
+    ]
 
 
 def test_renamed_file_checks_both_old_and_new_paths():
@@ -629,7 +635,7 @@ def test_required_checks_must_belong_to_the_same_ci_run():
 
 def test_latest_complete_successful_run_is_selected():
     pr = make_pr()
-    # 默认完整成功 run 140 之外，再添加完整成功 run 139。
+    # 较新的成功 run 必须优先于旧 run。
     pr["statusCheckRollup"].extend(
         check(name, run_id=139, job_id=13901 + i) for i, name in enumerate(CONFIG.required_checks)
     )
@@ -1072,6 +1078,87 @@ def test_internal_automation_pr_waits_for_real_mergeability_before_direct_merge(
 
     assert decision.kind == dm.WAIT_KIND
     assert merge_calls(fake) == []
+    assert len([call for call in fake.calls if call[:2] == ["pr", "view"]]) == dm.AUTOMATION_UNKNOWN_ATTEMPTS
+
+
+def test_internal_automation_pr_rechecks_checks_after_unknown_clears(monkeypatch):
+    first = make_pr(
+        headRefName="automation/release-state",
+        author={"login": "app/ruleset-deps-merger[bot]"},
+        mergeable="UNKNOWN",
+    )
+    second = make_pr(
+        headRefName="automation/release-state",
+        author={"login": "app/ruleset-deps-merger[bot]"},
+        mergeable="MERGEABLE",
+    )
+    fake = FakeGh([second], changed_files={SHA: ["README.md"]})
+    gh = dm.Gh(REPO, runner=fake)
+    original_evaluate = dm.evaluate_pr
+    observed = []
+
+    def evaluate(pr, *args, **kwargs):
+        observed.append(pr["mergeable"])
+        return original_evaluate(pr, *args, **kwargs)
+
+    monkeypatch.setattr(dm, "evaluate_pr", evaluate)
+    gh.view_pr = lambda number: fake.prs[number]
+    decision = dm._automation_decision(gh, CONFIG, first, expected_sha=SHA)
+
+    assert decision.kind == dm.MERGE_KIND
+    assert observed == ["UNKNOWN", "MERGEABLE"]
+    assert len([call for call in fake.calls if call[0] == "api" and "/compare/" in call[1]]) == 2
+    assert len([call for call in fake.calls if call[0] == "api" and "/check-runs" in call[1]]) == 1
+
+
+def test_internal_automation_pr_rejects_merge_queue_without_writes():
+    pr = make_pr(
+        headRefName="automation/release-state",
+        author={"login": "app/ruleset-deps-merger[bot]"},
+        isMergeQueueEnabled=True,
+    )
+    fake = FakeGh([pr], changed_files={SHA: ["README.md"]})
+
+    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
+
+    assert decision.kind == dm.BLOCK_KIND
+    assert "merge queue" in decision.reason
+    assert merge_calls(fake) == []
+
+
+def test_internal_automation_pr_dry_run_does_not_revoke_existing_request():
+    pr = make_pr(
+        headRefName="automation/release-state",
+        author={"login": "app/ruleset-deps-merger[bot]"},
+        autoMergeRequest=own_request(),
+    )
+    fake = FakeGh([pr], changed_files={SHA: ["README.md"]})
+
+    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=True)
+
+    assert decision.kind == dm.MERGE_KIND
+    assert fake.prs[40]["autoMergeRequest"] == own_request()
+    assert merge_calls(fake) == []
+
+
+def test_internal_automation_pr_does_not_merge_when_revocation_cannot_be_confirmed():
+    class PendingRevocationGh(FakeGh):
+        def _merge(self, cmd):
+            if "--disable-auto" in cmd:
+                return ""
+            return super()._merge(cmd)
+
+    pr = make_pr(
+        headRefName="automation/release-state",
+        author={"login": "app/ruleset-deps-merger[bot]"},
+        autoMergeRequest=own_request(),
+    )
+    fake = PendingRevocationGh([pr], changed_files={SHA: ["README.md"]})
+
+    with pytest.raises(dm.GhError, match="撤销未生效"):
+        dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
+
+    assert not [call for call in fake.calls if call[:2] == ["pr", "merge"] and "--match-head-commit" in call]
 
 
 def test_already_merged_pr_is_idempotent_success():
