@@ -443,7 +443,10 @@ def test_dependency_merge_has_single_writer_and_main_only_execution():
     assert "schedule" not in workflow["jobs"]["merge"]
     assert events["workflow_run"]["workflows"] == ["CI"]
     assert events["workflow_dispatch"]["inputs"]["dry_run"]["default"] is True
-    assert workflow["concurrency"] == {"group": "dependency-merge", "cancel-in-progress": False}
+    assert workflow["concurrency"] == {
+        "group": "dependency-merge-${{ github.event.workflow_run.head_branch || inputs.pr_number }}",
+        "cancel-in-progress": False,
+    }
 
     checkout = workflow["jobs"]["merge"]["steps"][0]
     assert checkout["with"] == {"ref": "main", "persist-credentials": False}

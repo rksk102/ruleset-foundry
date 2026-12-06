@@ -34,7 +34,7 @@ on:  # zizmor: ignore[dangerous-triggers] 仅执行 main 代码并通过 App API
 permissions: {}
 
 concurrency:
-  group: dependency-merge
+  group: dependency-merge-${{ github.event.workflow_run.head_branch || inputs.pr_number }}
   cancel-in-progress: false
 
 jobs:
