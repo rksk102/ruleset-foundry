@@ -38,11 +38,8 @@ CONFIG_DATA = {
         "内核冒烟",
         "工作流静态检查",
         "禁止提交生成产物",
-    ],
-    "optional_checks": [
-        {"name": "Analyze (python)"},
-        {"name": "Analyze (actions)"},
-        {"name": "CodeQL", "allow_conclusions": ["SKIPPED", "NEUTRAL"]},
+        "Analyze (actions)",
+        "Analyze (python)",
     ],
 }
 CONFIG = dm.parse_config(CONFIG_DATA)
@@ -70,9 +67,6 @@ def status_context(name, state):
 
 def default_checks():
     entries = [check(name) for name in CONFIG_DATA["required_checks"]]
-    entries.append(check("Analyze (python)"))
-    entries.append(check("Analyze (actions)"))
-    entries.append(check("CodeQL", conclusion="SKIPPED"))
     # 辅助检查失败不参与合并判定。
     entries.append(check("CodeRabbit", conclusion="FAILURE"))
     return entries
@@ -92,7 +86,6 @@ def make_pr(number=40, **overrides):
         "baseRefOid": BASE_SHA,
         "autoMergeRequest": None,
         "mergeable": "MERGEABLE",
-        "isMergeQueueEnabled": False,
         "reviewDecision": None,
         "statusCheckRollup": [
             {
@@ -146,13 +139,12 @@ def workflow_jobs(pr, run_id, attempt=1):
 class FakeGh:
     """gh 命令边界替身；只实现本模块用到的调用，不访问网络。"""
 
-    def __init__(self, prs=(), comments=None, check_pages=None, run_overrides=None, job_pages=None,
+    def __init__(self, prs=(), check_pages=None, run_overrides=None, job_pages=None,
                  auto_merge_pending=False, changed_files=None):
         self.prs = {int(pr["number"]): copy.deepcopy(pr) for pr in prs}
         self.check_pages = check_pages
         self.run_overrides = run_overrides or {}
         self.job_pages = {} if job_pages is None else job_pages
-        self.comments = {int(number): list(bodies) for number, bodies in (comments or {}).items()}
         self.calls = []
         self.failures = []
         self.auto_merge_pending = auto_merge_pending
@@ -173,8 +165,6 @@ class FakeGh:
             return self._list(cmd)
         if cmd[:2] == ["pr", "merge"]:
             return self._merge(cmd)
-        if cmd[:2] == ["pr", "comment"]:
-            return self._comment(cmd)
         if cmd[0] == "api":
             return self._api(cmd)
         raise AssertionError(f"未预期的 gh 调用: {cmd}")
@@ -244,11 +234,16 @@ class FakeGh:
     def _view(self, cmd):
         number = int(cmd[2])
         fields = _flag(cmd, "--json").split(",")
-        if fields == ["comments"]:
-            bodies = self.comments.get(number, [])
-            return json.dumps({"comments": [{"body": body} for body in bodies]})
         if number not in self.prs:
             raise dm.GhError(f"PR #{number} 不存在")
+        supported = {
+            "number", "state", "isDraft", "baseRefName", "author", "headRepository", "headRepositoryOwner",
+            "headRefName", "headRefOid", "baseRefOid", "autoMergeRequest", "mergeable", "reviewDecision",
+            "statusCheckRollup", "url",
+        }
+        unknown = set(fields) - supported
+        if unknown:
+            raise dm.GhError(f"Unknown JSON field: {sorted(unknown)[0]}")
         return json.dumps(copy.deepcopy(self.prs[number]))
 
     def _list(self, cmd):
@@ -269,20 +264,15 @@ class FakeGh:
         sha = _flag(cmd, "--match-head-commit")
         if pr["headRefOid"] != sha:
             raise dm.GhError(f"match-head-commit 不匹配: {sha} != {pr['headRefOid']}")
-        if "--auto" in cmd:
-            pr["autoMergeRequest"] = {
-                "enabledBy": {"login": "app/ruleset-deps-merger[bot]"},
-                "mergeMethod": "MERGE",
-            }
-            if self.auto_merge_pending:
-                return ""
-        pr["state"] = "MERGED"
-        pr["mergeCommit"] = {"oid": "c" * 40}
-        return ""
-
-    def _comment(self, cmd):
-        number = int(cmd[2])
-        self.comments.setdefault(number, []).append(_flag(cmd, "--body"))
+        if "--auto" not in cmd:
+            raise dm.GhError("只允许登记原生 auto-merge")
+        pr["autoMergeRequest"] = {
+            "enabledBy": {"login": "app/ruleset-deps-merger[bot]"},
+            "mergeMethod": "MERGE",
+        }
+        if not self.auto_merge_pending:
+            pr["state"] = "MERGED"
+            pr["mergeCommit"] = {"oid": "c" * 40}
         return ""
 
 
@@ -312,10 +302,6 @@ def merge_calls(fake):
     return [call for call in fake.calls if call[:2] == ["pr", "merge"]]
 
 
-def comment_calls(fake):
-    return [call for call in fake.calls if call[:2] == ["pr", "comment"]]
-
-
 def write_config(work_dir, data=None):
     path = work_dir / "dependency-merge.yml"
     path.write_text(
@@ -331,29 +317,32 @@ def test_pr40_like_eligible_pr_is_dry_run_merge():
     assert decision.kind == dm.MERGE_KIND
     assert decision.merged is False
     assert decision.head_sha == SHA
-    assert decision.checks["CodeQL"] == "skipped"
     assert "CodeRabbit" not in decision.checks
     assert merge_calls(fake) == []
-    assert comment_calls(fake) == []
 
 
-def test_real_merge_uses_plain_merge_exact_head_sha_and_comment():
-    decision, fake = run_pr(make_pr(), dry_run=False)
+def test_registration_uses_native_merge_and_does_not_claim_final_merge():
+    pr = make_pr()
+    fake = FakeGh([pr], auto_merge_pending=True)
+    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
 
     assert decision.kind == dm.MERGE_KIND
-    assert decision.merged is True
+    assert decision.auto_merge_enabled is True
+    assert decision.merged is False
     assert merge_calls(fake) == [
         ["pr", "merge", "40", "--repo", REPO, "--auto", "--merge", "--match-head-commit", SHA]
     ]
+    assert fake.prs[40]["state"] == "OPEN"
+    assert "已登记" in decision.reason
+
+
+def test_auto_merge_request_may_complete_before_readback():
+    decision, fake = run_pr(make_pr(), dry_run=False)
+
+    assert decision.merged is True
+    assert decision.auto_merge_enabled is False
     assert fake.prs[40]["state"] == "MERGED"
-    bodies = fake.comments[40]
-    assert len(bodies) == 1
-    body = bodies[0]
-    assert body.startswith("<!-- ruleset-deps-merger:head-sha=")
-    assert "### ruleset-deps-merger 已合并" in body
-    assert "`main` 的必需检查已通过" in body
-    assert "`python-dependencies`" in body
-    assert f"`{SHA[:12]}`" in body
+    assert "--auto" in merge_calls(fake)[0]
 
 
 def test_auto_merge_registration_accepts_open_pr_without_claiming_it_merged():
@@ -365,13 +354,15 @@ def test_auto_merge_registration_accepts_open_pr_without_claiming_it_merged():
     assert decision.auto_merge_enabled is True
     assert decision.merged is False
     assert fake.prs[40]["state"] == "OPEN"
-    assert comment_calls(fake) == []
+    assert decision.reason.startswith("已登记")
 
 
 def test_unknown_mergeable_is_delegated_to_native_auto_merge_after_ci_verification():
-    decision, fake = run_pr(make_pr(mergeable="UNKNOWN"), dry_run=False)
+    pr = make_pr(mergeable="UNKNOWN")
+    fake = FakeGh([pr], auto_merge_pending=True)
+    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
 
-    assert decision.merged is True
+    assert decision.auto_merge_enabled is True
     assert "--auto" in merge_calls(fake)[0]
 
 
@@ -386,7 +377,6 @@ def test_own_auto_merge_request_is_idempotent_after_revalidation():
     assert decision.auto_merge_enabled is True
     assert decision.merged is False
     assert merge_calls(fake) == []
-    assert comment_calls(fake) == []
 
 
 def own_request():
@@ -396,7 +386,7 @@ def own_request():
     }
 
 
-def test_blocked_pr_revokes_its_own_auto_merge_request():
+def test_blocked_pr_revokes_its_own_auto_merge_once():
     pr = make_pr(autoMergeRequest=own_request(), reviewDecision="CHANGES_REQUESTED")
 
     decision, fake = run_pr(pr, dry_run=False)
@@ -406,7 +396,7 @@ def test_blocked_pr_revokes_its_own_auto_merge_request():
     assert merge_calls(fake) == [["pr", "merge", "40", "--repo", REPO, "--disable-auto"]]
 
 
-def test_waiting_pr_revokes_its_own_auto_merge_request():
+def test_pending_pr_revokes_its_own_auto_merge_once():
     pr = make_pr(autoMergeRequest=own_request())
     replace_check(pr, "test", check("test", status="IN_PROGRESS", conclusion=None))
 
@@ -415,6 +405,22 @@ def test_waiting_pr_revokes_its_own_auto_merge_request():
     assert decision.kind == dm.WAIT_KIND
     assert fake.prs[40]["autoMergeRequest"] is None
     assert merge_calls(fake) == [["pr", "merge", "40", "--repo", REPO, "--disable-auto"]]
+
+
+def test_auto_merge_revocation_must_be_confirmed_before_returning():
+    class PendingRevocationGh(FakeGh):
+        def _merge(self, cmd):
+            if "--disable-auto" in cmd:
+                return ""
+            return super()._merge(cmd)
+
+    pr = make_pr(autoMergeRequest=own_request(), reviewDecision="CHANGES_REQUESTED")
+    fake = PendingRevocationGh([pr])
+
+    with pytest.raises(dm.GhError, match="撤销未生效"):
+        dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
+
+    assert not [call for call in fake.calls if "--match-head-commit" in call]
 
 
 def test_blocked_pr_without_own_request_does_not_touch_auto_merge():
@@ -450,23 +456,20 @@ def test_automation_files_are_bound_to_captured_base_and_head_commits():
     assert not [call for call in fake.calls if call[:2] == ["pr", "diff"]]
 
 
-def test_gh_bot_author_and_auto_merge_actor_use_the_same_allowlist_identity():
+def test_automation_request_is_idempotent_without_revocation_or_direct_merge():
     pr = make_pr(
         headRefName="automation/release-state",
         author={"login": "app/ruleset-deps-merger[bot]"},
         autoMergeRequest=own_request(),
     )
-    fake = FakeGh([pr], changed_files={SHA: ["README.md"]})
+    fake = FakeGh([pr], changed_files={SHA: ["README.md"]}, auto_merge_pending=True)
 
     decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
 
-    assert decision.auto_merge_enabled is False
-    assert decision.merged is True
-    assert fake.prs[40]["autoMergeRequest"] is None
-    assert merge_calls(fake) == [
-        ["pr", "merge", "40", "--repo", REPO, "--disable-auto"],
-        ["pr", "merge", "40", "--repo", REPO, "--merge", "--match-head-commit", SHA],
-    ]
+    assert decision.auto_merge_enabled is True
+    assert decision.merged is False
+    assert fake.prs[40]["autoMergeRequest"] == own_request()
+    assert merge_calls(fake) == []
 
 
 def test_renamed_file_checks_both_old_and_new_paths():
@@ -575,31 +578,8 @@ def test_auto_merge_response_loss_is_recovered_by_readback():
     decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
 
     assert decision.auto_merge_enabled is True
+    assert decision.merged is False
     assert len(merge_calls(fake)) == 1
-
-
-def test_existing_head_marker_comment_is_deduplicated():
-    marker_body = f"{dm.COMMENT_MARKER.format(sha=SHA)}\n旧评论"
-    fake = FakeGh([make_pr()], comments={40: [marker_body]})
-    gh = dm.Gh(REPO, runner=fake)
-
-    decision = dm.run_single(gh, CONFIG, pr_number=40, dry_run=False)
-
-    assert decision.merged is True
-    assert fake.comments[40] == [marker_body]
-    assert comment_calls(fake) == []
-
-
-def test_comment_failure_only_warns_after_confirmed_merge():
-    fake = FakeGh([make_pr()])
-    fake.fail_when(lambda cmd: cmd[:2] == ["pr", "comment"])
-    gh = dm.Gh(REPO, runner=fake)
-
-    decision = dm.run_single(gh, CONFIG, pr_number=40, dry_run=False)
-
-    assert decision.kind == dm.MERGE_KIND
-    assert decision.merged is True
-    assert fake.prs[40]["state"] == "MERGED"
 
 
 def test_foreign_check_run_cannot_satisfy_required_check():
@@ -687,6 +667,7 @@ def test_completed_pull_request_run_can_merge_using_only_its_current_attempt():
     fake = FakeGh(
         [pr],
         run_overrides={"run_attempt": 2},
+        auto_merge_pending=True,
         job_pages={2: [
             {"total_count": len(jobs), "jobs": jobs[:1]},
             {"total_count": len(jobs), "jobs": jobs[1:]},
@@ -696,7 +677,7 @@ def test_completed_pull_request_run_can_merge_using_only_its_current_attempt():
 
     decision = dm.run_single(gh, CONFIG, pr_number=40)
 
-    assert decision.merged is True
+    assert decision.auto_merge_enabled is True
     job_calls = [call for call in fake.calls if call[0] == "api" and call[1].endswith("/jobs")]
     assert [call[1] for call in job_calls] == [f"repos/{REPO}/actions/runs/140/attempts/2/jobs"]
 
@@ -733,7 +714,7 @@ def test_run_for_wrong_pr_or_without_completed_success_does_not_merge(override):
 
     assert decision.kind == dm.WAIT_KIND
     assert merge_calls(fake) == []
-    assert comment_calls(fake) == []
+    assert merge_calls(fake) == []
 
 
 @pytest.mark.parametrize(
@@ -763,7 +744,7 @@ def test_successful_check_cannot_replace_matching_successful_attempt_job(overrid
 
     assert decision.kind == dm.WAIT_KIND
     assert merge_calls(fake) == []
-    assert comment_calls(fake) == []
+    assert merge_calls(fake) == []
 
 
 def test_incomplete_jobs_pagination_stops_merge_even_when_first_page_has_all_required_jobs():
@@ -835,71 +816,27 @@ def test_required_check_boundaries(replacement, expected_kind, needle):
     assert merge_calls(fake) == []
 
 
-@pytest.mark.parametrize(
-    ("name", "replacement", "expected_kind", "needle"),
-    [
-        ("Analyze (python)", None, dm.MERGE_KIND, ""),
-        (
-            "Analyze (actions)",
-            check("Analyze (actions)", status="IN_PROGRESS", conclusion=None, run_id=140, job_id=14098),
-            dm.WAIT_KIND,
-            "Analyze (actions) pending",
-        ),
-        (
-            "Analyze (python)",
-            check("Analyze (python)", conclusion="SKIPPED", run_id=140, job_id=14099),
-            dm.BLOCK_KIND,
-            "skipped",
-        ),
-        ("CodeQL", check("CodeQL", conclusion="NEUTRAL"), dm.MERGE_KIND, ""),
-    ],
-    ids=["absent", "pending", "unallowed-skipped", "codeql-neutral"],
-)
-def test_optional_check_boundaries(name, replacement, expected_kind, needle):
+@pytest.mark.parametrize("name", ["Analyze (actions)", "Analyze (python)"])
+def test_analysis_must_be_complete_in_the_trusted_ci_run(name):
     pr = make_pr()
-    replace_check(pr, name, replacement)
+    replace_check(pr, name, check(name, status="IN_PROGRESS", conclusion=None))
 
-    decision, _fake = run_pr(pr, expected_sha=SHA)
-
-    assert decision.kind == expected_kind
-    if needle:
-        assert needle in decision.reason
-
-
-def test_optional_codeql_failure_outside_ci_run_blocks_merge():
-    pr = make_pr()
-    replace_check(pr, "CodeQL", {
-        "__typename": "CheckRun", "name": "CodeQL", "status": "completed", "conclusion": "failure",
-        "head_sha": SHA, "app": {"id": 57789}, "details_url": f"https://github.com/{REPO}/runs/777",
-    })
-
-    decision, _fake = run_pr(pr)
-
-    assert decision.kind == dm.BLOCK_KIND
-    assert "CodeQL failure" in decision.reason
-
-
-def test_optional_pending_check_outside_ci_run_waits():
-    pr = make_pr()
-    replace_check(pr, "Analyze (python)", {
-        "__typename": "CheckRun", "name": "Analyze (python)", "status": "in_progress", "conclusion": None,
-        "head_sha": SHA, "app": {"id": 57789}, "details_url": f"https://github.com/{REPO}/runs/778",
-    })
-
-    decision, _fake = run_pr(pr)
+    decision, fake = run_pr(pr)
 
     assert decision.kind == dm.WAIT_KIND
-    assert "Analyze (python) pending" in decision.reason
+    assert f"{name} pending" in decision.reason
+    assert merge_calls(fake) == []
 
 
-def test_all_optional_checks_absent_do_not_block():
+def test_analysis_failure_in_trusted_ci_run_blocks_registration():
     pr = make_pr()
-    for name in ("Analyze (python)", "Analyze (actions)", "CodeQL"):
-        replace_check(pr, name, None)
+    replace_check(pr, "Analyze (python)", check("Analyze (python)", conclusion="FAILURE"))
 
-    decision, _fake = run_pr(pr)
+    decision, fake = run_pr(pr)
 
-    assert decision.kind == dm.MERGE_KIND
+    assert decision.kind == dm.BLOCK_KIND
+    assert "Analyze (python) failure" in decision.reason
+    assert merge_calls(fake) == []
 
 
 def test_status_context_cannot_replace_required_ci_check():
@@ -978,6 +915,25 @@ def test_expected_head_mismatch_blocks():
     assert merge_calls(fake) == []
 
 
+def test_internal_auto_merge_cannot_survive_a_stale_event_head():
+    pr = make_pr(
+        headRefName="automation/release-state",
+        author={"login": "app/ruleset-deps-merger[bot]"},
+        autoMergeRequest=own_request(),
+    )
+    fake = FakeGh([pr], changed_files={SHA: ["README.md"]})
+
+    decision = dm.run_single(
+        dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, head_sha=OTHER_SHA, dry_run=False,
+    )
+
+    assert decision.kind == dm.BLOCK_KIND
+    assert "head SHA 已变化" in decision.reason
+    assert fake.prs[40]["autoMergeRequest"] is None
+    assert merge_calls(fake) == [["pr", "merge", "40", "--repo", REPO, "--disable-auto"]]
+    assert not [call for call in fake.calls if "--match-head-commit" in call]
+
+
 @pytest.mark.parametrize(
     "branch",
     [
@@ -1012,17 +968,17 @@ def test_trusted_automation_pr_uses_its_own_actor_and_file_policy():
         headRefName="automation/release-state",
         author={"login": "ruleset-deps-merger[bot]"},
     )
-    fake = FakeGh([pr], changed_files={SHA: ["README.md", "state/release.sha256"]})
+    fake = FakeGh([pr], auto_merge_pending=True, changed_files={SHA: ["README.md", "state/release.sha256"]})
 
     decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
 
     assert decision.kind == dm.MERGE_KIND
-    assert decision.merged is True
-    assert decision.auto_merge_enabled is False
+    assert decision.merged is False
+    assert decision.auto_merge_enabled is True
     assert decision.group == "release-state"
     compare = [call for call in fake.calls if call[0] == "api" and "/compare/" in call[1]]
     assert len(compare) == 1
-    assert merge_calls(fake) == [["pr", "merge", "40", "--repo", REPO, "--merge", "--match-head-commit", SHA]]
+    assert merge_calls(fake) == [["pr", "merge", "40", "--repo", REPO, "--auto", "--merge", "--match-head-commit", SHA]]
 
 
 def test_automation_pr_with_unexpected_file_is_blocked_before_ci_or_merge():
@@ -1051,82 +1007,23 @@ def test_dependabot_actor_cannot_use_an_internal_automation_branch():
     assert not [call for call in fake.calls if call[:2] == ["pr", "diff"]]
 
 
-def test_internal_automation_pr_does_not_leave_async_auto_merge_waiting():
-    pr = make_pr(
-        headRefName="automation/mihomo-kernel",
-        author={"login": "app/ruleset-deps-merger[bot]"},
-    )
-    fake = FakeGh([pr], auto_merge_pending=True, changed_files={SHA: ["config.yaml"]})
-
-    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
-
-    assert decision.merged is True
-    assert fake.prs[40]["state"] == "MERGED"
-    assert "--auto" not in merge_calls(fake)[0]
-    assert fake.prs[40]["autoMergeRequest"] is None
-
-
-def test_internal_automation_pr_waits_for_real_mergeability_before_direct_merge():
+def test_internal_automation_pr_delegates_unknown_mergeability_to_native_auto_merge():
     pr = make_pr(
         headRefName="automation/release-state",
         author={"login": "app/ruleset-deps-merger[bot]"},
         mergeable="UNKNOWN",
     )
-    fake = FakeGh([pr], changed_files={SHA: ["README.md"]})
+    fake = FakeGh([pr], auto_merge_pending=True, changed_files={SHA: ["README.md"]})
 
     decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
 
-    assert decision.kind == dm.WAIT_KIND
-    assert merge_calls(fake) == []
-    assert len([call for call in fake.calls if call[:2] == ["pr", "view"]]) == dm.AUTOMATION_UNKNOWN_ATTEMPTS
+    assert decision.auto_merge_enabled is True
+    assert decision.merged is False
+    assert fake.prs[40]["state"] == "OPEN"
+    assert len([call for call in fake.calls if call[:2] == ["pr", "view"]]) == 2
 
 
-def test_internal_automation_pr_rechecks_checks_after_unknown_clears(monkeypatch):
-    first = make_pr(
-        headRefName="automation/release-state",
-        author={"login": "app/ruleset-deps-merger[bot]"},
-        mergeable="UNKNOWN",
-    )
-    second = make_pr(
-        headRefName="automation/release-state",
-        author={"login": "app/ruleset-deps-merger[bot]"},
-        mergeable="MERGEABLE",
-    )
-    fake = FakeGh([second], changed_files={SHA: ["README.md"]})
-    gh = dm.Gh(REPO, runner=fake)
-    original_evaluate = dm.evaluate_pr
-    observed = []
-
-    def evaluate(pr, *args, **kwargs):
-        observed.append(pr["mergeable"])
-        return original_evaluate(pr, *args, **kwargs)
-
-    monkeypatch.setattr(dm, "evaluate_pr", evaluate)
-    gh.view_pr = lambda number: fake.prs[number]
-    decision = dm._automation_decision(gh, CONFIG, first, expected_sha=SHA)
-
-    assert decision.kind == dm.MERGE_KIND
-    assert observed == ["UNKNOWN", "MERGEABLE"]
-    assert len([call for call in fake.calls if call[0] == "api" and "/compare/" in call[1]]) == 2
-    assert len([call for call in fake.calls if call[0] == "api" and "/check-runs" in call[1]]) == 1
-
-
-def test_internal_automation_pr_rejects_merge_queue_without_writes():
-    pr = make_pr(
-        headRefName="automation/release-state",
-        author={"login": "app/ruleset-deps-merger[bot]"},
-        isMergeQueueEnabled=True,
-    )
-    fake = FakeGh([pr], changed_files={SHA: ["README.md"]})
-
-    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
-
-    assert decision.kind == dm.BLOCK_KIND
-    assert "merge queue" in decision.reason
-    assert merge_calls(fake) == []
-
-
-def test_internal_automation_pr_dry_run_does_not_revoke_existing_request():
+def test_internal_automation_pr_dry_run_keeps_existing_request():
     pr = make_pr(
         headRefName="automation/release-state",
         author={"login": "app/ruleset-deps-merger[bot]"},
@@ -1141,26 +1038,6 @@ def test_internal_automation_pr_dry_run_does_not_revoke_existing_request():
     assert merge_calls(fake) == []
 
 
-def test_internal_automation_pr_does_not_merge_when_revocation_cannot_be_confirmed():
-    class PendingRevocationGh(FakeGh):
-        def _merge(self, cmd):
-            if "--disable-auto" in cmd:
-                return ""
-            return super()._merge(cmd)
-
-    pr = make_pr(
-        headRefName="automation/release-state",
-        author={"login": "app/ruleset-deps-merger[bot]"},
-        autoMergeRequest=own_request(),
-    )
-    fake = PendingRevocationGh([pr], changed_files={SHA: ["README.md"]})
-
-    with pytest.raises(dm.GhError, match="撤销未生效"):
-        dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
-
-    assert not [call for call in fake.calls if call[:2] == ["pr", "merge"] and "--match-head-commit" in call]
-
-
 def test_already_merged_pr_is_idempotent_success():
     decision, fake = run_pr(make_pr(state="MERGED"))
 
@@ -1168,7 +1045,7 @@ def test_already_merged_pr_is_idempotent_success():
     assert decision.already_merged is True
     assert decision.merged is False
     assert merge_calls(fake) == []
-    assert comment_calls(fake) == []
+    assert merge_calls(fake) == []
 
 
 def test_already_merged_pr_skips_checks_even_when_api_fails():
@@ -1180,7 +1057,7 @@ def test_already_merged_pr_skips_checks_even_when_api_fails():
 
     assert decision.already_merged is True
     assert not [call for call in fake.calls if call[0] == "api"]
-    assert merge_calls(fake) == [] and comment_calls(fake) == []
+    assert merge_calls(fake) == []
 
 
 @pytest.mark.parametrize(
@@ -1202,23 +1079,6 @@ def test_ineligible_pr_is_rejected_before_loading_ci(overrides, expected_sha, re
     assert decision.kind == dm.BLOCK_KIND
     assert reason in decision.reason
     assert all(command[:2] == ["pr", "view"] for command in fake.calls)
-
-
-def test_reconcile_isolates_non_gh_error_per_pr(monkeypatch):
-    fake = FakeGh([make_pr(40), make_pr(41, headRefOid=OTHER_SHA), make_pr(42, headRefOid="c" * 40)])
-    gh = dm.Gh(REPO, runner=fake)
-    original = dm.process_pr
-
-    def fail_one(gh, config, pr, **kwargs):
-        if pr["number"] == 41:
-            raise RuntimeError("boom")
-        return original(gh, config, pr, **kwargs)
-
-    monkeypatch.setattr(dm, "process_pr", fail_one)
-    decisions = dm.run_reconcile(gh, CONFIG, dry_run=True)
-
-    assert [decision.kind for decision in decisions] == [dm.MERGE_KIND, dm.ERROR_KIND, dm.MERGE_KIND]
-    assert decisions[1].pr_number == 41
 
 
 def test_head_branch_lookup_requires_unique_open_pr():
@@ -1247,40 +1107,6 @@ def test_head_branch_lookup_finds_single_pr():
     assert merge_calls(fake) == []
 
 
-def test_reconcile_uses_each_pr_current_head_sha():
-    fake = FakeGh([make_pr(40), make_pr(41, headRefOid=OTHER_SHA)])
-    gh = dm.Gh(REPO, runner=fake)
-
-    decisions = dm.run_reconcile(gh, CONFIG, dry_run=False)
-
-    assert [decision.kind for decision in decisions] == [dm.MERGE_KIND, dm.MERGE_KIND]
-    assert merge_calls(fake) == [
-        ["pr", "merge", "40", "--repo", REPO, "--auto", "--merge", "--match-head-commit", SHA],
-        ["pr", "merge", "41", "--repo", REPO, "--auto", "--merge", "--match-head-commit", OTHER_SHA],
-    ]
-
-
-def test_reconcile_continues_after_one_pr_error():
-    fake = FakeGh([
-        make_pr(40),
-        make_pr(41, author={"login": "mallory"}, headRefOid=OTHER_SHA),
-        make_pr(42, headRefOid="c" * 40),
-    ])
-    fake.fail_when(lambda cmd: cmd[:2] == ["pr", "merge"] and cmd[2] == "42")
-    gh = dm.Gh(REPO, runner=fake)
-
-    decisions = dm.run_reconcile(gh, CONFIG, dry_run=False)
-
-    assert [decision.kind for decision in decisions] == [
-        dm.MERGE_KIND,
-        dm.BLOCK_KIND,
-        dm.ERROR_KIND,
-    ]
-    assert fake.prs[40]["state"] == "MERGED"
-    assert fake.prs[41]["state"] == "OPEN"
-    assert fake.prs[42]["state"] == "OPEN"
-
-
 def test_load_config_from_work_dir(work_dir):
     path = write_config(work_dir)
 
@@ -1290,7 +1116,7 @@ def test_load_config_from_work_dir(work_dir):
     assert config.base_branch == "main"
     assert "dependabot[bot]" in config.allowed_authors
     assert config.required_checks[0] == "lint"
-    assert config.optional_checks[-1].allow_conclusions == frozenset({"skipped", "neutral"})
+    assert set(config.required_checks) == set(CONFIG_DATA["required_checks"])
 
 
 def test_config_rejects_missing_required_key(work_dir):
@@ -1333,7 +1159,7 @@ def test_config_rejects_invalid_yaml(work_dir):
         dm.load_config(path)
 
 
-@pytest.mark.parametrize("suffix", ["required_checks:\n  - lint\n", "  name: Analyze (python)\n"])
+@pytest.mark.parametrize("suffix", ["required_checks:\n  - lint\n", "allowed_groups:\n  - python-dependencies\n"])
 def test_config_rejects_duplicate_keys(work_dir, suffix):
     path = write_config(work_dir)
     with path.open("a", encoding="utf-8") as handle:
@@ -1376,7 +1202,7 @@ def test_main_dry_run_true_does_not_merge(work_dir):
 
     assert code == 0
     assert merge_calls(fake) == []
-    assert comment_calls(fake) == []
+    assert merge_calls(fake) == []
 
 
 def test_main_empty_head_sha_uses_current_pr_head(work_dir):
@@ -1412,7 +1238,7 @@ def test_main_wait_is_exit_zero(work_dir):
 
     assert code == 0
     assert merge_calls(fake) == []
-    assert comment_calls(fake) == []
+    assert merge_calls(fake) == []
     assert len([call for call in fake.calls if call[:2] == ["pr", "view"]]) == 1
 
 
@@ -1441,19 +1267,6 @@ def test_main_merge_error_exits_nonzero(work_dir):
     assert merge_calls(fake)
 
 
-def test_main_reconcile_error_continues_and_exits_nonzero(work_dir):
-    fake = FakeGh([make_pr(40), make_pr(41, headRefOid=OTHER_SHA)])
-    fake.fail_when(lambda cmd: cmd[:2] == ["pr", "merge"] and cmd[2] == "41")
-
-    code = dm.main(
-        ["--config", str(write_config(work_dir)), "--reconcile", "--dry-run", "false"],
-        runner=fake,
-    )
-
-    assert code == 1
-    assert fake.prs[40]["state"] == "MERGED"
-
-
 def test_main_rejects_malformed_head_sha(work_dir):
     with pytest.raises(SystemExit):
         dm.main(
@@ -1465,14 +1278,6 @@ def test_main_rejects_malformed_head_sha(work_dir):
                 "--head-sha",
                 "abc",
             ],
-            runner=FakeGh([]),
-        )
-
-
-def test_main_rejects_reconcile_with_pr_number(work_dir):
-    with pytest.raises(SystemExit):
-        dm.main(
-            ["--config", str(write_config(work_dir)), "--reconcile", "--pr-number", "40"],
             runner=FakeGh([]),
         )
 
@@ -1508,4 +1313,4 @@ def test_wait_decision_returns_without_retry_or_write():
     assert decision.kind == dm.WAIT_KIND
     assert len([call for call in fake.calls if call[:2] == ["pr", "view"]]) == 1
     assert merge_calls(fake) == []
-    assert comment_calls(fake) == []
+    assert merge_calls(fake) == []

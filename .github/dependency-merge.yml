@@ -26,10 +26,5 @@ required_checks:
   - 内核冒烟
   - 工作流静态检查
   - 禁止提交生成产物
-optional_checks:
-  - name: Analyze (python)
-  - name: Analyze (actions)
-  - name: CodeQL
-    allow_conclusions:
-      - SKIPPED
-      - NEUTRAL
+  - Analyze (actions)
+  - Analyze (python)

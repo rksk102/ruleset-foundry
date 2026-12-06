@@ -18,15 +18,15 @@ on:  # zizmor: ignore[dangerous-triggers] 仅执行 main 代码并通过 App API
   workflow_dispatch:
     inputs:
       pr_number:
-        description: "要评估的 PR 编号；留空则扫描全部开放 PR"
-        required: false
+        description: "要评估的 PR 编号"
+        required: true
         type: string
       head_sha:
         description: "已验证的 HEAD SHA；仅可与 PR 编号一起使用，留空则使用 PR 当前 HEAD"
         required: false
         type: string
       dry_run:
-        description: "只评估，不合并、不评论"
+        description: "只评估，不登记 auto-merge"
         required: true
         default: true
         type: boolean
@@ -71,44 +71,61 @@ jobs:
           permission-pull-requests: write
           permission-checks: read
           permission-actions: read
-      - name: 评估并合并符合条件的自动化 PR
+      - name: 评估并登记符合条件的自动化 PR
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number || inputs.pr_number }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha || inputs.head_sha }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
-          RECONCILE: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number == '' }}
         run: |
           set -euo pipefail
-          if [ "$RECONCILE" = "true" ]; then
-            if [ -n "${HEAD_SHA:-}" ]; then
-              echo "::error::提供 head_sha 时必须指定 pr_number"
-              exit 1
-            fi
-            uv run --no-sync python scripts/dependency_merge.py \
-              --config .github/dependency-merge.yml \
-              --reconcile \
-              --dry-run "$DRY_RUN"
+          if [ "${{ github.event_name }}" = "workflow_run" ] && [ -z "${HEAD_SHA:-}" ]; then
+            echo "::error::workflow_run.head_sha 为空，拒绝在没有 SHA 绑定的情况下登记"
+            exit 1
+          fi
+          args=(
+            --config .github/dependency-merge.yml
+            --dry-run "$DRY_RUN"
+          )
+          if [ -n "${HEAD_SHA:-}" ]; then
+            args+=(--head-sha "$HEAD_SHA")
+          fi
+          if [ -n "${PR_NUMBER:-}" ]; then
+            args+=(--pr-number "$PR_NUMBER")
+          elif [ -n "${HEAD_BRANCH:-}" ]; then
+            args+=(--head-branch "$HEAD_BRANCH")
           else
-            if [ "${{ github.event_name }}" = "workflow_run" ] && [ -z "${HEAD_SHA:-}" ]; then
-              echo "::error::workflow_run.head_sha 为空，拒绝在没有 SHA 绑定的情况下合并"
-              exit 1
-            fi
-            args=(
-              --config .github/dependency-merge.yml
-              --dry-run "$DRY_RUN"
-            )
-            if [ -n "${HEAD_SHA:-}" ]; then
-              args+=(--head-sha "$HEAD_SHA")
-            fi
-            if [ -n "${PR_NUMBER:-}" ]; then
-              args+=(--pr-number "$PR_NUMBER")
-            elif [ -n "${HEAD_BRANCH:-}" ]; then
-              args+=(--head-branch "$HEAD_BRANCH")
-            else
-              echo "::error::workflow_run 未提供 PR 编号或 head 分支"
-              exit 1
-            fi
-            uv run --no-sync python scripts/dependency_merge.py "${args[@]}"
+            echo "::error::workflow_run 未提供 PR 编号或 head 分支"
+            exit 1
+          fi
+          uv run --no-sync python scripts/dependency_merge.py "${args[@]}"
+
+  notify-on-failure:
+    name: "失败告警"
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    needs: merge
+    if: always() && needs.merge.result == 'failure'
+    permissions:
+      issues: write
+    steps:
+      - name: 评论或创建固定告警 Issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number || inputs.pr_number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha || inputs.head_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          TITLE="[告警] 自动化 PR 合并失败"
+          NUMBER=$(gh issue list --state open --limit 1000 --json number,title \
+            --jq "[.[] | select(.title == \"$TITLE\") | .number] | first // empty")
+          BODY=$(printf '自动合并登记失败，请检查运行日志。\n\n- PR: %s\n- HEAD: %s\n- Run: %s\n- 时间(UTC): %s\n' \
+            "${PR_NUMBER:-未知}" "${HEAD_SHA:-未知}" "$RUN_URL" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")
+          if [ -n "$NUMBER" ]; then
+            gh issue comment "$NUMBER" --body "$BODY"
+          else
+            gh issue create --title "$TITLE" --body "$BODY"
           fi
