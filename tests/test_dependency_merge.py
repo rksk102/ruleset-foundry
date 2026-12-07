@@ -150,14 +150,13 @@ class FakeGh:
     """gh 命令边界替身；只实现本模块用到的调用，不访问网络。"""
 
     def __init__(self, prs=(), check_pages=None, run_overrides=None, job_pages=None,
-                 auto_merge_pending=False, changed_files=None):
+                 changed_files=None):
         self.prs = {int(pr["number"]): copy.deepcopy(pr) for pr in prs}
         self.check_pages = check_pages
         self.run_overrides = run_overrides or {}
         self.job_pages = {} if job_pages is None else job_pages
         self.calls = []
         self.failures = []
-        self.auto_merge_pending = auto_merge_pending
         self.changed_files = changed_files or {}
 
     def fail_when(self, predicate):
@@ -268,30 +267,15 @@ class FakeGh:
         return json.dumps(prs)
 
     def _merge(self, cmd):
-        if cmd[0] == "api":
-            number = int(cmd[1].split("/")[-2])
-            pr = self.prs[number]
-            if cmd.count("PUT") != 1 or cmd.count("-X") != 1 or _form_flag(cmd, "sha") != pr["headRefOid"]:
-                raise dm.GhError("REST merge 必须使用 PUT 和当前精确 HEAD")
-            pr["state"] = "MERGED"
-            pr["mergeCommit"] = {"oid": "c" * 40}
-            return json.dumps({"merged": True, "sha": "c" * 40, "message": None})
-        number = int(cmd[2])
+        if cmd[0] != "api":
+            raise AssertionError(f"未预期的合并写入: {cmd}")
+        number = int(cmd[1].split("/")[-2])
         pr = self.prs[number]
-        if "--disable-auto" in cmd:
-            pr["autoMergeRequest"] = None
-            return ""
-        sha = _flag(cmd, "--match-head-commit")
-        if pr["headRefOid"] != sha:
-            raise dm.GhError(f"match-head-commit 不匹配: {sha} != {pr['headRefOid']}")
-        pr["autoMergeRequest"] = {
-            "enabledBy": {"login": "app/ruleset-deps-merger[bot]"},
-            "mergeMethod": "MERGE",
-        }
-        if not self.auto_merge_pending:
-            pr["state"] = "MERGED"
-            pr["mergeCommit"] = {"oid": "c" * 40}
-        return ""
+        if cmd.count("PUT") != 1 or cmd.count("-X") != 1 or _form_flag(cmd, "sha") != pr["headRefOid"]:
+            raise dm.GhError("REST merge 必须使用 PUT 和当前精确 HEAD")
+        pr["state"] = "MERGED"
+        pr["mergeCommit"] = {"oid": "c" * 40}
+        return json.dumps({"merged": True, "sha": "c" * 40, "message": None})
 
 
 def run_pr(pr, *, config=CONFIG, dry_run=True, expected_sha=None, use_branch=False):
@@ -344,7 +328,6 @@ def test_current_head_merges_server_side_without_native_registration():
 
     assert decision.kind == dm.MERGE_KIND
     assert decision.merged is True
-    assert decision.auto_merge_enabled is False
     assert fake.prs[40]["state"] == "MERGED"
     assert merge_calls(fake) == [
         ["api", f"repos/{REPO}/pulls/40/merge", "-X", "PUT", "-f", f"sha={SHA}", "-f", "merge_method=merge"]
@@ -355,24 +338,9 @@ def test_current_head_merge_is_idempotent_after_readback():
     decision, fake = run_pr(make_pr(), dry_run=False)
 
     assert decision.merged is True
-    assert decision.auto_merge_enabled is False
     assert fake.prs[40]["state"] == "MERGED"
     assert merge_calls(fake) == [
         ["api", f"repos/{REPO}/pulls/40/merge", "-X", "PUT", "-f", f"sha={SHA}", "-f", "merge_method=merge"]
-    ]
-
-
-def test_own_auto_merge_request_is_idempotent_after_revalidation():
-    pr = make_pr(autoMergeRequest=own_request())
-    fake = FakeGh([pr])
-
-    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
-
-    assert decision.merged is True
-    assert fake.prs[40]["autoMergeRequest"] is None
-    assert merge_calls(fake) == [
-        ["pr", "merge", "40", "--repo", REPO, "--disable-auto"],
-        ["api", f"repos/{REPO}/pulls/40/merge", "-X", "PUT", "-f", f"sha={SHA}", "-f", "merge_method=merge"],
     ]
 
 
@@ -383,14 +351,33 @@ def own_request():
     }
 
 
-def test_blocked_pr_revokes_its_own_auto_merge_once():
-    pr = make_pr(autoMergeRequest=own_request(), reviewDecision="CHANGES_REQUESTED")
+@pytest.mark.parametrize(
+    "scenario",
+    ["dependabot-block", "dependabot-wait", "dependabot-merge", "internal-merge", "internal-check-error"],
+)
+def test_legacy_auto_merge_request_fails_closed_without_runtime_revocation(scenario):
+    overrides = {"autoMergeRequest": own_request()}
+    fake_kwargs = {}
+    if scenario == "dependabot-block":
+        overrides["reviewDecision"] = "CHANGES_REQUESTED"
+    elif scenario.startswith("internal"):
+        overrides.update(
+            headRefName="automation/release-state",
+            author={"login": "app/ruleset-deps-merger[bot]"},
+        )
+        fake_kwargs["changed_files"] = {SHA: ["README.md"]}
+    pr = make_pr(**overrides)
+    if scenario == "dependabot-wait":
+        replace_check(pr, "test", check("test", status="IN_PROGRESS", conclusion=None))
+    fake = FakeGh([pr], **fake_kwargs)
+    if scenario == "internal-check-error":
+        fake.fail_when(lambda cmd: cmd[0] == "api" and cmd[1].endswith("/check-runs"))
 
-    decision, fake = run_pr(pr, dry_run=False)
+    with pytest.raises(dm.GhError, match="旧原生 auto-merge"):
+        dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
 
-    assert decision.kind == dm.BLOCK_KIND
-    assert fake.prs[40]["autoMergeRequest"] is None
-    assert merge_calls(fake) == [["pr", "merge", "40", "--repo", REPO, "--disable-auto"]]
+    assert fake.prs[40]["autoMergeRequest"] == own_request()
+    assert merge_calls(fake) == []
 
 
 def test_pending_pr_does_not_revoke_a_valid_native_request():
@@ -404,38 +391,6 @@ def test_pending_pr_does_not_revoke_a_valid_native_request():
     assert merge_calls(fake) == []
 
 
-def test_revocation_log_mentions_only_a_confirmed_write():
-    pr = make_pr(reviewDecision="CHANGES_REQUESTED")
-
-    decision, _fake = run_pr(pr, dry_run=False)
-
-    assert "已撤销" not in decision.reason
-
-
-def test_successful_revocation_log_appears_once():
-    pr = make_pr(autoMergeRequest=own_request(), reviewDecision="CHANGES_REQUESTED")
-
-    decision, _fake = run_pr(pr, dry_run=False)
-
-    assert decision.reason.count("已撤销") == 1
-
-
-def test_auto_merge_revocation_must_be_confirmed_before_returning():
-    class PendingRevocationGh(FakeGh):
-        def _merge(self, cmd):
-            if "--disable-auto" in cmd:
-                return ""
-            return super()._merge(cmd)
-
-    pr = make_pr(autoMergeRequest=own_request(), reviewDecision="CHANGES_REQUESTED")
-    fake = PendingRevocationGh([pr])
-
-    with pytest.raises(dm.GhError, match="撤销未生效"):
-        dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
-
-    assert not [call for call in fake.calls if "--match-head-commit" in call]
-
-
 def test_blocked_pr_without_own_request_does_not_touch_auto_merge():
     decision, fake = run_pr(make_pr(reviewDecision="CHANGES_REQUESTED"), dry_run=False)
 
@@ -443,12 +398,13 @@ def test_blocked_pr_without_own_request_does_not_touch_auto_merge():
     assert merge_calls(fake) == []
 
 
-def test_dry_run_block_does_not_revoke_auto_merge():
+def test_dry_run_with_legacy_request_fails_closed_without_writes():
     pr = make_pr(autoMergeRequest=own_request(), reviewDecision="CHANGES_REQUESTED")
+    fake = FakeGh([pr])
 
-    decision, fake = run_pr(pr, dry_run=True)
+    with pytest.raises(dm.GhError, match="旧原生 auto-merge"):
+        dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=True)
 
-    assert decision.kind == dm.BLOCK_KIND
     assert fake.prs[40]["autoMergeRequest"] == own_request()
     assert merge_calls(fake) == []
 
@@ -469,26 +425,7 @@ def test_automation_files_are_bound_to_captured_base_and_head_commits():
     assert not [call for call in fake.calls if call[:2] == ["pr", "diff"]]
 
 
-def test_internal_automation_pr_revokes_legacy_native_request_before_direct_merge():
-    pr = make_pr(
-        headRefName="automation/release-state",
-        author={"login": "app/ruleset-deps-merger[bot]"},
-        autoMergeRequest=own_request(),
-    )
-    fake = FakeGh([pr], changed_files={SHA: ["README.md"]})
-
-    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
-
-    assert decision.merged is True
-    assert decision.auto_merge_enabled is False
-    assert fake.prs[40]["autoMergeRequest"] is None
-    assert merge_calls(fake) == [
-        ["pr", "merge", "40", "--repo", REPO, "--disable-auto"],
-        ["api", f"repos/{REPO}/pulls/40/merge", "-X", "PUT", "-f", f"sha={SHA}", "-f", "merge_method=merge"],
-    ]
-
-
-def test_revocation_refuses_to_modify_a_newer_head():
+def test_merge_refuses_to_modify_a_newer_head():
     class ChangedHeadGh(FakeGh):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
@@ -502,15 +439,13 @@ def test_revocation_refuses_to_modify_a_newer_head():
     pr = make_pr(
         headRefName="automation/release-state",
         author={"login": "app/ruleset-deps-merger[bot]"},
-        autoMergeRequest=own_request(),
     )
     fake = ChangedHeadGh([pr], changed_files={SHA: ["README.md"]})
 
     with pytest.raises(dm.GhError, match="写入前 HEAD 已变化"):
         dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
 
-    assert fake.prs[40]["autoMergeRequest"] == own_request()
-    assert not [call for call in merge_calls(fake) if "--disable-auto" in call]
+    assert merge_calls(fake) == []
 
 
 def test_stale_event_with_policy_block_never_revokes_current_request():
@@ -540,17 +475,33 @@ def test_stale_event_precedes_every_write_triggering_policy(overrides):
     assert merge_calls(fake) == []
 
 
-def test_current_head_pending_legacy_request_is_migrated_then_waits():
-    pr = make_pr(autoMergeRequest=own_request())
-    replace_check(pr, "test", check("test", status="IN_PROGRESS", conclusion=None))
-    fake = FakeGh([pr], run_overrides={"status": "in_progress", "conclusion": None})
+def test_invalid_auto_merge_request_format_fails_closed():
+    fake = FakeGh([make_pr(autoMergeRequest="invalid")])
 
-    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, head_sha=SHA, dry_run=False)
+    with pytest.raises(dm.GhError, match="格式无效"):
+        dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
 
-    assert decision.kind == dm.WAIT_KIND
-    assert fake.prs[40]["autoMergeRequest"] is None
-    assert merge_calls(fake) == [["pr", "merge", "40", "--repo", REPO, "--disable-auto"]]
-    assert not [call for call in fake.calls if call[0] == "api" and call[1].endswith("/merge")]
+    assert merge_calls(fake) == []
+
+
+def test_merge_refuses_legacy_request_appearing_after_evaluation():
+    class LegacyAppearsGh(FakeGh):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.views = 0
+
+        def _view(self, cmd):
+            self.views += 1
+            if self.views > 1:
+                self.prs[40]["autoMergeRequest"] = own_request()
+            return super()._view(cmd)
+
+    fake = LegacyAppearsGh([make_pr()])
+
+    with pytest.raises(dm.GhError, match="写入前仍存在"):
+        dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
+
+    assert merge_calls(fake) == []
 
 
 def test_merge_api_denial_preserves_original_error():
@@ -663,18 +614,17 @@ def test_automation_policies_require_an_actor(work_dir):
         dm.load_config(path)
 
 
-def test_auto_merge_response_loss_is_recovered_by_readback():
+def test_merge_response_loss_is_recovered_by_readback():
     class ResponseLostGh(FakeGh):
         def _merge(self, cmd):
             super()._merge(cmd)
             raise dm.GhError("响应丢失")
 
-    fake = ResponseLostGh([make_pr()], auto_merge_pending=True)
+    fake = ResponseLostGh([make_pr()])
 
     decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
 
     assert decision.merged is True
-    assert decision.auto_merge_enabled is False
     assert fake.prs[40]["state"] == "MERGED"
 
 
@@ -708,11 +658,10 @@ def test_required_checks_must_belong_to_the_same_ci_run():
     assert merge_calls(fake) == []
 
 
-def test_internal_automation_error_revokes_legacy_request_before_failing():
+def test_internal_automation_check_read_error_preserves_original_failure():
     pr = make_pr(
         headRefName="automation/release-state",
         author={"login": "app/ruleset-deps-merger[bot]"},
-        autoMergeRequest=own_request(),
     )
     fake = FakeGh([pr], changed_files={SHA: ["README.md"]})
     fake.fail_when(lambda cmd: cmd[0] == "api" and cmd[1].endswith("/check-runs"))
@@ -720,16 +669,13 @@ def test_internal_automation_error_revokes_legacy_request_before_failing():
     with pytest.raises(dm.GhError, match="注入的 gh 失败"):
         dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
 
-    assert fake.prs[40]["autoMergeRequest"] is None
-    assert merge_calls(fake) == [["pr", "merge", "40", "--repo", REPO, "--disable-auto"]]
-    assert not [call for call in fake.calls if call[1].endswith("/merge") and call[0] == "api"]
+    assert merge_calls(fake) == []
 
 
-def test_internal_automation_check_failure_revokes_old_request():
+def test_internal_automation_check_failure_preserves_original_failure():
     pr = make_pr(
         headRefName="automation/release-state",
         author={"login": "app/ruleset-deps-merger[bot]"},
-        autoMergeRequest=own_request(),
     )
     replace_check(pr, "test", check("test", conclusion="FAILURE", run_id=140, job_id=5001))
     fake = FakeGh([pr], changed_files={SHA: ["README.md"]})
@@ -737,8 +683,7 @@ def test_internal_automation_check_failure_revokes_old_request():
     with pytest.raises(dm.GhError, match="test failure"):
         dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
 
-    assert fake.prs[40]["autoMergeRequest"] is None
-    assert merge_calls(fake) == [["pr", "merge", "40", "--repo", REPO, "--disable-auto"]]
+    assert merge_calls(fake) == []
 
 
 def test_latest_complete_successful_run_is_selected():
@@ -803,7 +748,6 @@ def test_completed_pull_request_run_can_merge_using_only_its_current_attempt():
     decision = dm.run_single(gh, CONFIG, pr_number=40)
 
     assert decision.merged is True
-    assert decision.auto_merge_enabled is False
     job_calls = [call for call in fake.calls if call[0] == "api" and call[1].endswith("/jobs")]
     assert [call[1] for call in job_calls] == [f"repos/{REPO}/actions/runs/140/attempts/2/jobs"]
 
@@ -1111,7 +1055,6 @@ def test_trusted_automation_pr_uses_its_own_actor_and_file_policy():
 
     assert decision.kind == dm.MERGE_KIND
     assert decision.merged is True
-    assert decision.auto_merge_enabled is False
     assert decision.group == "release-state"
     compare = [call for call in fake.calls if call[0] == "api" and "/compare/" in call[1]]
     assert len(compare) == 1
@@ -1157,12 +1100,11 @@ def test_internal_automation_pr_delegates_unknown_mergeability_to_service_side_m
     decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
 
     assert decision.merged is True
-    assert decision.auto_merge_enabled is False
     assert fake.prs[40]["state"] == "MERGED"
     assert len([call for call in fake.calls if call[:2] == ["pr", "view"]]) == 3
 
 
-def test_internal_automation_pr_dry_run_keeps_existing_request():
+def test_internal_automation_pr_dry_run_with_legacy_request_fails_closed():
     pr = make_pr(
         headRefName="automation/release-state",
         author={"login": "app/ruleset-deps-merger[bot]"},
@@ -1170,9 +1112,9 @@ def test_internal_automation_pr_dry_run_keeps_existing_request():
     )
     fake = FakeGh([pr], changed_files={SHA: ["README.md"]})
 
-    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=True)
+    with pytest.raises(dm.GhError, match="旧原生 auto-merge"):
+        dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=True)
 
-    assert decision.kind == dm.MERGE_KIND
     assert fake.prs[40]["autoMergeRequest"] == own_request()
     assert merge_calls(fake) == []
 

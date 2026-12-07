@@ -26,7 +26,7 @@ on:  # zizmor: ignore[dangerous-triggers] 仅执行 main 代码并通过 App API
         required: false
         type: string
       dry_run:
-        description: "只评估，不登记 auto-merge"
+        description: "只评估，不执行合并"
         required: true
         default: true
         type: boolean

@@ -2,9 +2,10 @@
 """按白名单策略和当前精确 HEAD 合并受控 PR。
 
 所有受控检查必须绑定精确 HEAD、同一可信 CI run 和当前 attempt。
-只执行一次评估；写入前重新读取 PR，过期事件和核验异常不修改授权。
+只执行一次评估；写入前重新读取 PR，过期事件只读退出。
+不创建或撤销原生 auto-merge 授权；本 App 的残留旧授权显式失败，交由上线时一次性人工核验处理。
 
-退出码：0 = 合并、已合并、等待或策略拒绝；1 = 配置、API 或合并错误。
+退出码：0 = 合并、已合并、等待或策略拒绝；1 = 配置、API、合并或残留旧授权错误。
 """
 
 import argparse
@@ -133,7 +134,6 @@ class Decision:
     checks: dict[str, str] = field(default_factory=dict)
     already_merged: bool = False
     merged: bool = False
-    auto_merge_enabled: bool = False
     group: str = ""
     automation: bool = False
 
@@ -303,9 +303,6 @@ class Gh:
         )
         if data.get("merged") is not True:
             raise GhError(f"PR #{number} 的服务端合并未成功: {data.get('message', '未知原因')}")
-
-    def disable_auto_merge(self, number):
-        self._run(["pr", "merge", str(number), "--repo", self.repository, "--disable-auto"])
 
     def changed_files(self, base_sha, head_sha):
         if not (
@@ -662,15 +659,15 @@ def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None, load_changed
         return decide(BLOCK_KIND, "PR 仍为 Draft")
 
     auto_merge = pr.get("autoMergeRequest")
-    own_auto_merge = False
     if auto_merge is not None:
         if not isinstance(auto_merge, dict):
-            return decide(BLOCK_KIND, "原生 auto-merge 请求格式无效")
-        enabled_by = auto_merge.get("enabledBy")
-        actor = enabled_by.get("login") if isinstance(enabled_by, dict) else None
-        if actor not in BOT_ACTORS or auto_merge.get("mergeMethod") != "MERGE":
-            return decide(BLOCK_KIND, "已存在其他来源或合并策略的原生 auto-merge 请求，拒绝接管")
-        own_auto_merge = True
+            raise GhError("原生 auto-merge 请求格式无效")
+        if _own_auto_merge_request(pr):
+            raise GhError(
+                f"PR #{number} 存在本 App 的旧原生 auto-merge 请求；"
+                "需人工按当前 HEAD 核验并撤销后重试"
+            )
+        return decide(BLOCK_KIND, "已存在其他来源或合并策略的原生 auto-merge 请求，拒绝接管")
 
     if pr.get("reviewDecision") == "CHANGES_REQUESTED":
         return decide(BLOCK_KIND, "审查状态为 CHANGES_REQUESTED")
@@ -712,13 +709,6 @@ def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None, load_changed
         return decide(check_kind, check_reason)
     if source_reason:
         return decide(WAIT_KIND, source_reason)
-    if own_auto_merge:
-        return decide(
-            MERGE_KIND, f"本 App 的旧原生授权已按当前 HEAD {head_sha} 重新核验，改为一次性服务端合并",
-            group=group,
-            automation=automation is not None,
-            auto_merge_enabled=True,
-        )
     return decide(
         MERGE_KIND, f"满足合并条件（分支 {branch}，分组 {group}，head {head_sha}）",
         group=group,
@@ -726,33 +716,20 @@ def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None, load_changed
     )
 
 
-def _confirmed_auto_merge(fresh, head_sha):
-    if not isinstance(fresh, dict) or fresh.get("state") != "OPEN" or fresh.get("headRefOid") != head_sha:
-        return False
-    request = fresh.get("autoMergeRequest")
+def _own_auto_merge_request(pr):
+    request = pr.get("autoMergeRequest") if isinstance(pr, dict) else None
     if not isinstance(request, dict) or request.get("mergeMethod") != "MERGE":
         return False
     enabled_by = request.get("enabledBy")
     return isinstance(enabled_by, dict) and enabled_by.get("login") in BOT_ACTORS
 
 
-def _revoke_own_auto_merge(gh, pr, expected_sha):
-    if not _confirmed_auto_merge(pr, expected_sha):
-        return False
-    gh.disable_auto_merge(pr["number"])
-    fresh = gh.view_pr(pr["number"])
-    if fresh.get("autoMergeRequest") is not None:
-        raise GhError(f"PR #{pr['number']} 的 auto-merge 撤销未生效")
-    if fresh.get("headRefOid") != expected_sha:
-        raise GhError(f"PR #{pr['number']} 撤销后 HEAD 已变化")
-    return True
-
-
 def merge_current_pr(gh, decision):
     current = gh.view_pr(decision.pr_number)
     if current.get("headRefOid") != decision.head_sha:
         raise GhError(f"PR #{decision.pr_number} 写入前 HEAD 已变化")
-    _revoke_own_auto_merge(gh, current, decision.head_sha)
+    if _own_auto_merge_request(current):
+        raise GhError(f"PR #{decision.pr_number} 写入前仍存在本 App 的旧原生 auto-merge 请求")
     merge_error = None
     try:
         gh.merge_pr(decision.pr_number, decision.head_sha)
@@ -765,9 +742,6 @@ def merge_current_pr(gh, decision):
             raise GhError(f"{merge_error}；合并后回读失败: {read_exc}") from merge_error
         raise
     if fresh.get("state") == "MERGED" and fresh.get("headRefOid") == decision.head_sha:
-        if decision.auto_merge_enabled:
-            decision.auto_merge_enabled = False
-            decision.reason = f"本 App 的旧授权已按当前 HEAD {decision.head_sha} 重新核验，改为一次性服务端合并"
         decision.merged = True
         return
     if merge_error is not None:
@@ -806,45 +780,20 @@ def _load_verified_checks(gh, config, pr):
 
 def process_pr(gh, config, pr, expected_sha=None, dry_run=False):
     automation = next((policy for policy in config.automation_prs if policy.head_branch == pr.get("headRefName")), None)
-    try:
-        decision = evaluate_pr(
-            pr,
-            config,
-            expected_sha=expected_sha,
-            load_checks=lambda: _load_verified_checks(gh, config, pr),
-            load_changed_files=(
-                (lambda: gh.changed_files(pr.get("baseRefOid"), pr.get("headRefOid")))
-                if automation is not None else None
-            ),
-        )
-    except GhError as exc:
-        if dry_run:
-            raise
-        # 依赖 PR 的检查读取异常不是策略拒绝，保留原有原生请求。
-        if automation is None:
-            raise
-        try:
-            revoked = (
-                _revoke_own_auto_merge(gh, pr, pr["headRefOid"])
-                if _confirmed_auto_merge(pr, pr.get("headRefOid")) else False
-            )
-        except GhError as revoke_exc:
-            raise GhError(f"{exc}；撤销本 App 的 auto-merge 请求也失败: {revoke_exc}") from exc
-        suffix = "；已撤销并确认本 App 的旧授权" if revoked else ""
-        raise GhError(f"{exc}{suffix}") from exc
-    if decision.kind in (BLOCK_KIND, WAIT_KIND) and not decision.reason.startswith("过期事件") and not dry_run:
-        try:
-            if _revoke_own_auto_merge(gh, pr, decision.head_sha):
-                decision.reason += "；已撤销本 App 的原生 auto-merge 请求"
-        except GhError as exc:
-            raise GhError(
-                f"PR #{decision.pr_number} 策略判定为{DECISION_LABELS[decision.kind]}，"
-                f"但撤销本 App 的 auto-merge 请求失败: {exc}"
-            ) from exc
+    decision = evaluate_pr(
+        pr,
+        config,
+        expected_sha=expected_sha,
+        load_checks=lambda: _load_verified_checks(gh, config, pr),
+        load_changed_files=(
+            (lambda: gh.changed_files(pr.get("baseRefOid"), pr.get("headRefOid")))
+            if automation is not None else None
+        ),
+    )
     if decision.kind != MERGE_KIND or decision.already_merged:
         return decision
     if dry_run:
-        decision.reason = f"{decision.reason}；dry-run 不执行合并或登记"
+        decision.reason = f"{decision.reason}；dry-run 不执行合并"
         return decision
     try:
         merge_current_pr(gh, decision)
@@ -885,8 +834,6 @@ def report_decision(decision):
         info(f"  检查 {name}: {decision.checks[name]}")
     if decision.merged:
         success(f"PR {number} 合并后已确认 MERGED（head={decision.head_sha}）")
-    elif decision.auto_merge_enabled:
-        success(f"PR {number} 已确认原生 auto-merge 登记（head={decision.head_sha}）")
 
 
 def _md_cell(value):
@@ -926,7 +873,7 @@ def _parse_bool(value):
 
 
 def _parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="按配置登记原生 auto-merge 或按精确 HEAD 合并内部 PR")
+    parser = argparse.ArgumentParser(description="按白名单策略和当前精确 HEAD 合并受控 PR")
     parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="合并配置路径")
     targets = parser.add_mutually_exclusive_group(required=True)
     targets.add_argument("--pr-number", type=int, help="只评估指定 PR 编号")
@@ -937,7 +884,7 @@ def _parse_args(argv=None):
         type=_parse_bool,
         default=False,
         metavar="true|false",
-        help="只判定，不登记 auto-merge",
+        help="只判定，不执行合并",
     )
     args = parser.parse_args(argv)
     args.head_sha = args.head_sha or None
