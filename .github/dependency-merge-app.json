@@ -2,7 +2,7 @@
   "name": "ruleset-deps-merger",
   "url": "https://github.com/rksk102/ruleset-foundry",
   "redirect_url": "https://github.com/rksk102/ruleset-foundry",
-  "description": "Create trusted automation PRs and merge verified updates with native auto-merge.",
+  "description": "Create trusted automation PRs and merge verified revisions with exact-HEAD API calls.",
   "public": false,
   "default_events": [],
   "default_permissions": {

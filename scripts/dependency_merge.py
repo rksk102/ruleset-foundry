@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""按白名单策略登记 Dependabot 原生 auto-merge，并按精确 HEAD 合并内部 PR。
+"""按白名单策略和当前精确 HEAD 合并受控 PR。
 
 所有受控检查必须绑定精确 HEAD、同一可信 CI run 和当前 attempt。
-只执行一次评估；内部 PR 不创建可跨 HEAD 继承的异步授权。
+只执行一次评估；写入前重新读取 PR，过期事件和核验异常不修改授权。
 
-退出码：0 = 登记、已登记、已合并、等待或策略拒绝；1 = 配置、API 或合并错误。
+退出码：0 = 合并、已合并、等待或策略拒绝；1 = 配置、API 或合并错误。
 """
 
 import argparse
@@ -294,24 +294,7 @@ class Gh:
 
     def merge_pr(self, number, sha):
         if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
-            raise GhError(f"拒绝登记 PR #{number}：head SHA 非法（{sha!r}）")
-        self._run(
-            [
-                "pr",
-                "merge",
-                str(number),
-                "--repo",
-                self.repository,
-                "--auto",
-                "--merge",
-                "--match-head-commit",
-                sha,
-            ]
-        )
-
-    def merge_internal_pr(self, number, sha):
-        if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
-            raise GhError(f"拒绝合并内部 PR #{number}：head SHA 非法（{sha!r}）")
+            raise GhError(f"拒绝合并 PR #{number}：head SHA 非法（{sha!r}）")
         data = self._json(
             [
                 "api", f"repos/{self.repository}/pulls/{number}/merge", "-X", "PUT",
@@ -319,7 +302,7 @@ class Gh:
             ]
         )
         if data.get("merged") is not True:
-            raise GhError(f"内部 PR #{number} 的服务端合并未成功: {data.get('message', '未知原因')}")
+            raise GhError(f"PR #{number} 的服务端合并未成功: {data.get('message', '未知原因')}")
 
     def disable_auto_merge(self, number):
         self._run(["pr", "merge", str(number), "--repo", self.repository, "--disable-auto"])
@@ -675,6 +658,9 @@ def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None, load_changed
     if not same_repo:
         return decide(BLOCK_KIND, repo_reason)
 
+    if expected_sha is not None and head_sha != expected_sha:
+        return decide(WAIT_KIND, f"过期事件: head SHA 已变化，期望 {expected_sha}，当前 {head_sha}；不修改当前授权")
+
     auto_merge = pr.get("autoMergeRequest")
     own_auto_merge = False
     if auto_merge is not None:
@@ -707,8 +693,6 @@ def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None, load_changed
 
     if not isinstance(head_sha, str) or not SHA_RE.fullmatch(head_sha):
         return decide(BLOCK_KIND, f"无法确认有效 head SHA（{head_sha!r}），拒绝无绑定合并")
-    if expected_sha is not None and head_sha != expected_sha:
-        return decide(WAIT_KIND, f"过期事件: head SHA 已变化，期望 {expected_sha}，当前 {head_sha}；不修改当前授权")
 
     if automation is not None:
         changed_files = load_changed_files() if load_changed_files is not None else ()
@@ -752,47 +736,35 @@ def _confirmed_auto_merge(fresh, head_sha):
     return isinstance(enabled_by, dict) and enabled_by.get("login") in BOT_ACTORS
 
 
-def _revoke_own_auto_merge(gh, pr):
-    if not _confirmed_auto_merge(pr, pr.get("headRefOid")):
+def _revoke_own_auto_merge(gh, pr, expected_sha):
+    if not _confirmed_auto_merge(pr, expected_sha):
         return False
     gh.disable_auto_merge(pr["number"])
     fresh = gh.view_pr(pr["number"])
     if fresh.get("autoMergeRequest") is not None:
         raise GhError(f"PR #{pr['number']} 的 auto-merge 撤销未生效")
-    if fresh.get("headRefOid") != pr["headRefOid"]:
+    if fresh.get("headRefOid") != expected_sha:
         raise GhError(f"PR #{pr['number']} 撤销后 HEAD 已变化")
     return True
 
 
-def merge_internal_pr(gh, decision):
-    # 内部 PR 的授权属于精确 HEAD，不能让 PR 级异步授权跨到未复核的后续提交。
-    if decision.auto_merge_enabled:
-        _revoke_own_auto_merge(gh, {"number": decision.pr_number, **gh.view_pr(decision.pr_number)})
-        decision.auto_merge_enabled = False
-    gh.merge_internal_pr(decision.pr_number, decision.head_sha)
-    fresh = gh.view_pr(decision.pr_number)
-    if fresh.get("state") != "MERGED" or fresh.get("headRefOid") != decision.head_sha:
-        raise GhError(f"内部 PR #{decision.pr_number} 服务端合并后未确认精确 HEAD 的 MERGED")
-    decision.merged = True
-
-
-def register_auto_merge(gh, decision):
+def merge_current_pr(gh, decision):
+    current = gh.view_pr(decision.pr_number)
+    if current.get("headRefOid") != decision.head_sha:
+        raise GhError(f"PR #{decision.pr_number} 写入前 HEAD 已变化")
+    _revoke_own_auto_merge(gh, current, decision.head_sha)
     try:
         gh.merge_pr(decision.pr_number, decision.head_sha)
     except GhError:
+        # 响应丢失后只读确认，避免在结果未知时重发合并或撤销授权。
         fresh = gh.view_pr(decision.pr_number)
-        if fresh.get("state") != "MERGED" and not _confirmed_auto_merge(fresh, decision.head_sha):
-            raise
     else:
         fresh = gh.view_pr(decision.pr_number)
-    if fresh.get("state") != "MERGED":
-        if not _confirmed_auto_merge(fresh, decision.head_sha):
-            raise GhError(f"PR #{decision.pr_number} 登记后未确认 MERGED 或本 App 的 auto-merge 请求")
-        decision.auto_merge_enabled = True
-        decision.reason = "已登记原生 auto-merge，等待 GitHub 完成合并"
-        return
-    if fresh.get("headRefOid") != decision.head_sha:
-        raise GhError(f"PR #{decision.pr_number} 合并后的 HEAD 无法确认")
+    if fresh.get("state") != "MERGED" or fresh.get("headRefOid") != decision.head_sha:
+        raise GhError(f"PR #{decision.pr_number} 服务端合并后未确认精确 HEAD 的 MERGED")
+    if decision.auto_merge_enabled:
+        decision.auto_merge_enabled = False
+        decision.reason = f"本 App 的旧授权已按当前 HEAD {decision.head_sha} 重新核验，改为一次性服务端合并"
     decision.merged = True
 
 
@@ -841,9 +813,12 @@ def process_pr(gh, config, pr, expected_sha=None, dry_run=False):
     except GhError as exc:
         if dry_run:
             raise
+        # 依赖 PR 的检查读取异常不是策略拒绝，保留原有原生请求。
+        if automation is None:
+            raise
         try:
             revoked = (
-                _revoke_own_auto_merge(gh, pr)
+                _revoke_own_auto_merge(gh, pr, pr["headRefOid"])
                 if _confirmed_auto_merge(pr, pr.get("headRefOid")) else False
             )
         except GhError as revoke_exc:
@@ -852,26 +827,20 @@ def process_pr(gh, config, pr, expected_sha=None, dry_run=False):
         raise GhError(f"{exc}{suffix}") from exc
     if decision.kind == BLOCK_KIND and not decision.reason.startswith("过期事件") and not dry_run:
         try:
-            if _revoke_own_auto_merge(gh, pr):
+            if _revoke_own_auto_merge(gh, pr, decision.head_sha):
                 decision.reason += "；已撤销本 App 的原生 auto-merge 请求"
         except GhError as exc:
             raise GhError(
                 f"PR #{decision.pr_number} 策略判定为{DECISION_LABELS[decision.kind]}，"
                 f"但撤销本 App 的 auto-merge 请求失败: {exc}"
             ) from exc
-        decision.reason += "；已撤销本 App 的原生 auto-merge 请求"
     if decision.kind != MERGE_KIND or decision.already_merged:
-        return decision
-    if decision.auto_merge_enabled and not decision.automation:
         return decision
     if dry_run:
         decision.reason = f"{decision.reason}；dry-run 不执行合并或登记"
         return decision
     try:
-        if decision.automation:
-            merge_internal_pr(gh, decision)
-        else:
-            register_auto_merge(gh, decision)
+        merge_current_pr(gh, decision)
     except GhError as exc:
         raise GhError(f"PR #{decision.pr_number} head={decision.head_sha}: {exc}") from exc
     return decision

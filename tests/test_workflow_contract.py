@@ -388,6 +388,61 @@ def test_ci_analysis_jobs_are_in_the_same_run_as_merge_checks():
         assert all("@" in step and len(step.rsplit("@", 1)[1]) == 40 for step in steps if "codeql-action" in step)
 
 
+def test_dependency_merge_serializes_writes_per_resolved_pr():
+    workflow = load_workflow("dependency-merge.yml")
+    assert "queue" not in workflow["concurrency"]
+    assert workflow["jobs"]["merge"]["concurrency"] == {
+        "group": "dependency-merge-${{ needs.prepare.outputs.pr_number }}",
+        "cancel-in-progress": False,
+    }
+    assert workflow["jobs"]["merge"]["needs"] == "prepare"
+    assert workflow["jobs"]["notify-on-failure"]["needs"] == ["prepare", "merge"]
+    prepare = workflow["jobs"]["prepare"]
+    assert prepare["permissions"] == {"pull-requests": "read"}
+    assert prepare["outputs"]["pr_number"] == "${{ steps.target.outputs.pr_number }}"
+    script = prepare["steps"][0]["run"]
+    assert "--head \"$HEAD_BRANCH\"" in script
+    assert ".headRefOid == env.HEAD_SHA" in script
+    assert workflow["jobs"]["merge"]["steps"][-1]["env"]["PR_NUMBER"] == "${{ needs.prepare.outputs.pr_number }}"
+    alert_env = workflow["jobs"]["notify-on-failure"]["steps"][0]["env"]
+    assert alert_env["PR_NUMBER"] == "${{ needs.prepare.outputs.pr_number }}"
+
+
+def test_dependency_merge_target_resolution_fails_closed(work_dir):
+    step = load_workflow("dependency-merge.yml")["jobs"]["prepare"]["steps"][0]
+    gh = work_dir / "gh"
+    gh.write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "${@: -1}" == *length ]]; then printf "1\\n"; else printf "40\\n"; fi\n',
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{work_dir}{os.pathsep}{os.environ['PATH']}",
+        "EVENT_NAME": "workflow_run",
+        "GH_TOKEN": "token",
+        "GH_REPO": "owner/repo",
+        "PR_NUMBER": "",
+        "HEAD_BRANCH": "automation/release-state",
+        "HEAD_SHA": "a" * 40,
+        "GITHUB_OUTPUT": str(work_dir / "output"),
+    }
+    result = subprocess.run(["bash", "-c", step["run"]], cwd=work_dir, capture_output=True, text=True, env=env)
+    assert result.returncode == 0, result.stderr
+    assert (work_dir / "output").read_text().strip() == "pr_number=40"
+
+    env["HEAD_SHA"] = "b" * 40
+    gh.write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "${@: -1}" == *length ]]; then printf "0\\n"; else printf "null\\n"; fi\n',
+        encoding="utf-8",
+    )
+    result = subprocess.run(["bash", "-c", step["run"]], cwd=work_dir, capture_output=True, text=True, env=env)
+    assert result.returncode == 1
+    assert "找到 0 个候选" in result.stdout
+
+
 def test_dependency_merge_covers_every_dependabot_group_including_major_updates():
     allowed = set(_dependency_policy()["allowed_groups"])
     config = yaml.safe_load((REPO / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
@@ -443,10 +498,11 @@ def test_dependency_merge_has_single_writer_and_main_only_execution():
     assert "schedule" not in workflow["jobs"]["merge"]
     assert events["workflow_run"]["workflows"] == ["CI"]
     assert events["workflow_dispatch"]["inputs"]["dry_run"]["default"] is True
-    assert workflow["concurrency"] == {
-        "group": "dependency-merge-${{ github.event.workflow_run.head_branch || inputs.pr_number }}",
-        "cancel-in-progress": False,
-    }
+    expected_group = (
+        "dependency-merge-event-"
+        "${{ github.event.workflow_run.pull_requests[0].number || inputs.pr_number }}"
+    )
+    assert workflow["concurrency"]["group"] == expected_group
 
     checkout = workflow["jobs"]["merge"]["steps"][0]
     assert checkout["with"] == {"ref": "main", "persist-credentials": False}
@@ -566,8 +622,8 @@ def test_dependency_merge_workflow_has_no_reconciliation_or_polling():
 def test_dependency_merge_failure_notification_reuses_open_alert(work_dir):
     workflow = load_workflow("dependency-merge.yml")
     notify = workflow["jobs"]["notify-on-failure"]
-    assert notify["needs"] == "merge"
-    assert notify["if"] == "always() && needs.merge.result == 'failure'"
+    assert notify["needs"] == ["prepare", "merge"]
+    assert notify["if"] == "always() && (needs.prepare.result == 'failure' || needs.merge.result == 'failure')"
     assert notify["permissions"] == {"issues": "write"}
     step = notify["steps"][0]
     gh = work_dir / "gh"

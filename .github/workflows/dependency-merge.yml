@@ -34,12 +34,68 @@ on:  # zizmor: ignore[dangerous-triggers] 仅执行 main 代码并通过 App API
 permissions: {}
 
 concurrency:
-  group: dependency-merge-${{ github.event.workflow_run.head_branch || inputs.pr_number }}
+  group: dependency-merge-event-${{ github.event.workflow_run.pull_requests[0].number || inputs.pr_number }}
   cancel-in-progress: false
 
 jobs:
-  merge:
+  prepare:
+    name: "解析合并目标"
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
     if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       (github.event.workflow_run.actor.login == 'dependabot[bot]' ||
+        github.event.workflow_run.actor.login == 'ruleset-deps-merger[bot]'))
+    outputs:
+      pr_number: ${{ steps.target.outputs.pr_number }}
+    permissions:
+      pull-requests: read
+    steps:
+      - name: 绑定 PR 编号
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number || inputs.pr_number }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha || inputs.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_run" ] && [ -z "${HEAD_SHA:-}" ]; then
+            echo "::error::workflow_run.head_sha 为空，拒绝绑定合并目标"
+            exit 1
+          fi
+          if [ -z "${PR_NUMBER:-}" ]; then
+            if [ "$EVENT_NAME" != "workflow_run" ]; then
+              echo "::error::手动评估必须提供 PR 编号"
+              exit 1
+            fi
+            matches=$(gh pr list --repo "${GH_REPO}" --state open --head "$HEAD_BRANCH" \
+              --json number,headRefOid --jq '[.[] | select(.headRefOid == env.HEAD_SHA)] | length')
+            if [ "$matches" != "1" ]; then
+              echo "::error::事件未提供 PR 编号，按分支和 HEAD 找到 $matches 个候选，拒绝猜测"
+              exit 1
+            fi
+            PR_NUMBER=$(gh pr list --repo "${GH_REPO}" --state open --head "$HEAD_BRANCH" \
+              --json number,headRefOid --jq '[.[] | select(.headRefOid == env.HEAD_SHA) | .number] | first')
+          fi
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::PR 编号无效"
+            exit 1
+          fi
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+
+  merge:
+    needs: prepare
+    concurrency:
+      group: dependency-merge-${{ needs.prepare.outputs.pr_number }}
+      cancel-in-progress: false
+    if: >-
+      success() &&
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.conclusion == 'success' &&
@@ -71,10 +127,10 @@ jobs:
           permission-pull-requests: write
           permission-checks: read
           permission-actions: read
-      - name: 评估并登记符合条件的自动化 PR
+      - name: 评估并按精确 HEAD 合并符合条件的自动化 PR
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number || inputs.pr_number }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha || inputs.head_sha }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
@@ -105,8 +161,8 @@ jobs:
     name: "失败告警"
     runs-on: ubuntu-latest
     timeout-minutes: 3
-    needs: merge
-    if: always() && needs.merge.result == 'failure'
+    needs: [prepare, merge]
+    if: always() && (needs.prepare.result == 'failure' || needs.merge.result == 'failure')
     permissions:
       issues: write
     steps:
@@ -114,7 +170,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number || inputs.pr_number }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha || inputs.head_sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |

@@ -27,12 +27,12 @@
 - 同一 tag 下只允许自动补全空哈希；已有非空哈希与上游资产不一致时，自动升级会失败并告警，
   不会直接改写信任锚，必须人工核查后处理。
 - 上游规则是不可信文本，不会被当作代码执行，但内容会原样进入发布产物。
-- Dependabot PR 由私有 `ruleset-deps-merger` GitHub App 的安装令牌登记 GitHub 原生 auto-merge；
-  仅允许配置中的分组在精确 HEAD SHA 和同一 CI run 的全部必需检查通过后登记，最终合并仍受 `main`
-  服务端 ruleset 约束。发布状态与内核 PR 的文件白名单基于捕获的 base/head 提交比较（包括重命名源
-  路径）。内部 PR 先撤销并回读确认本 App 的旧授权，再按精确 HEAD 调用服务端合并 API；Dependabot
-  登记后由 GitHub 异步完成合并。不运行定时补扫或轮询。过期事件、未决状态和核验异常不修改当前授权；
-  当前 HEAD 的策略拒绝及内部 PR 的旧授权迁移才撤销并回读确认，不接管其他来源。Bot 不执行 PR 分支代码，
+- Dependabot、发布状态和内核 PR 由私有 `ruleset-deps-merger` GitHub App 的安装令牌在
+  同一可信 CI run 的全部必需检查通过后，按当前精确 HEAD 调用 GitHub 服务端 merge API。
+  仅允许配置中的分组和同仓受控分支，最终合并仍受 `main` 服务端 ruleset 约束。内部 PR 的文件白名单
+  基于捕获的 base/head 提交比较（包括重命名源路径）。同一 PR 的自动与人工评估按 PR 编号串行，
+  不创建可跨 HEAD 继承的新异步授权；本 App 的旧原生请求仅在明确策略拒绝或迁移时撤销并回读确认。
+  过期事件不修改授权；Dependabot 的核验读取失败只报错，不撤销有效请求。Bot 不执行 PR 分支代码，
   不具有 ruleset bypass 或 Administration 权限；私钥只保存在仓库 Secret 中，可暂停 installation 回滚。
 - 第三方 GitHub Actions 均按 commit SHA 固定。
 
