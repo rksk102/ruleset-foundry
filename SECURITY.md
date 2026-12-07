@@ -21,18 +21,19 @@
 - 流水线会下载并执行 mihomo 内核，仅用于把 `.txt` 编译成 `.mrs`。内核按架构选择
   amd64 或 arm64，校验 GitHub asset digest、解压后 SHA-256、ELF 架构和可运行性。
 - `kernel-bump.yml` 验证新版本及两个架构哈希后，把更新提交到固定的 `automation/mihomo-kernel`
-  分支并创建 PR，经全部必需检查和文件白名单核验后由机器人按精确 HEAD 一次性合入 `main`，不再直接推送。
+  分支并创建 PR，经同一 CI run 的必需检查、CodeQL 分析和文件白名单核验后，由机器人按精确 HEAD
+  调用 GitHub 服务端合并 API，不再直接推送，也不让异步授权继承到后续提交。
   如果不接受该模型，请禁用该 workflow 的 commit job。
 - 同一 tag 下只允许自动补全空哈希；已有非空哈希与上游资产不一致时，自动升级会失败并告警，
   不会直接改写信任锚，必须人工核查后处理。
 - 上游规则是不可信文本，不会被当作代码执行，但内容会原样进入发布产物。
-- Dependabot PR 由私有 `ruleset-deps-merger` GitHub App 的安装令牌登记 GitHub 原生 auto-merge；
-  仅允许配置中的分组在精确 HEAD SHA 和全部必需检查通过后登记，最终合并仍受 `main` 服务端
-  ruleset 约束。策略判定阻塞或等待时会撤销本 App 已登记的请求；发布状态与内核 PR 的文件白名单
-  基于捕获的 base/head 提交比较（包括重命名源路径），并采用一次性合并，避免后续 HEAD 继承异步
-  auto-merge 授权。内部 PR 先撤销本 App 的旧登记，不支持 merge queue；`mergeable=UNKNOWN` 仅做有界
-  重读。Bot 不执行 PR 分支代码，不具有 ruleset bypass 或 Administration 权限；私钥只保存在仓库
-  Secret 中，可暂停 installation 回滚。
+- Dependabot、发布状态和内核 PR 由私有 `ruleset-deps-merger` GitHub App 的安装令牌在
+  同一可信 CI run 的全部必需检查通过后，按当前精确 HEAD 调用 GitHub 服务端 merge API。
+  仅允许配置中的分组和同仓受控分支，最终合并仍受 `main` 服务端 ruleset 约束。内部 PR 的文件白名单
+  基于捕获的 base/head 提交比较（包括重命名源路径）。事件先只读解析为 PR 编号，同一 PR 的自动与
+  人工评估按编号串行，不创建或撤销原生 auto-merge 授权。过期事件只读退出；本 App 的残留旧原生
+  请求会显式失败并告警，由上线时一次性人工核验处理。Dependabot 的核验读取异常只报错。Bot 不执行 PR 分支代码，
+  不具有 ruleset bypass 或 Administration 权限；私钥只保存在仓库 Secret 中，可暂停 installation 回滚。
 - 第三方 GitHub Actions 均按 commit SHA 固定。
 
 ## 报告漏洞

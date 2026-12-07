@@ -372,6 +372,77 @@ def _dependency_policy():
     return yaml.safe_load((REPO / ".github" / "dependency-merge.yml").read_text(encoding="utf-8"))
 
 
+def test_ci_analysis_jobs_are_in_the_same_run_as_merge_checks():
+    jobs = load_workflow("ci.yml")["jobs"]
+    assert {name for name in jobs if name.startswith("codeql-")} == {"codeql-actions", "codeql-python"}
+    for name in ("codeql-actions", "codeql-python"):
+        job = jobs[name]
+        assert job["name"] == f"Analyze ({name.removeprefix('codeql-')})"
+        assert job["permissions"] == {
+            "contents": "read",
+            "security-events": "write",
+        }
+        steps = [step.get("uses", "") for step in job["steps"]]
+        assert sum("github/codeql-action/init@" in step for step in steps) == 1
+        assert sum("github/codeql-action/analyze@" in step for step in steps) == 1
+        assert all("@" in step and len(step.rsplit("@", 1)[1]) == 40 for step in steps if "codeql-action" in step)
+
+
+def test_dependency_merge_serializes_writes_per_resolved_pr():
+    workflow = load_workflow("dependency-merge.yml")
+    assert "concurrency" not in workflow
+    assert workflow["jobs"]["merge"]["concurrency"] == {
+        "group": "dependency-merge-${{ needs.prepare.outputs.pr_number }}",
+        "cancel-in-progress": False,
+    }
+    assert workflow["jobs"]["merge"]["needs"] == "prepare"
+    assert workflow["jobs"]["notify-on-failure"]["needs"] == ["prepare", "merge"]
+    prepare = workflow["jobs"]["prepare"]
+    assert prepare["permissions"] == {"pull-requests": "read"}
+    assert prepare["outputs"]["pr_number"] == "${{ steps.target.outputs.pr_number }}"
+    script = prepare["steps"][0]["run"]
+    assert "--head \"$HEAD_BRANCH\"" in script
+    assert ".headRefOid == env.HEAD_SHA" in script
+    assert workflow["jobs"]["merge"]["steps"][-1]["env"]["PR_NUMBER"] == "${{ needs.prepare.outputs.pr_number }}"
+    alert_env = workflow["jobs"]["notify-on-failure"]["steps"][0]["env"]
+    assert alert_env["PR_NUMBER"] == "${{ needs.prepare.outputs.pr_number }}"
+
+
+def test_dependency_merge_target_resolution_fails_closed(work_dir):
+    step = load_workflow("dependency-merge.yml")["jobs"]["prepare"]["steps"][0]
+    gh = work_dir / "gh"
+    gh.write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "${@: -1}" == *length ]]; then printf "1\\n"; else printf "40\\n"; fi\n',
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{work_dir}{os.pathsep}{os.environ['PATH']}",
+        "EVENT_NAME": "workflow_run",
+        "GH_TOKEN": "token",
+        "GH_REPO": "owner/repo",
+        "PR_NUMBER": "",
+        "HEAD_BRANCH": "automation/release-state",
+        "HEAD_SHA": "a" * 40,
+        "GITHUB_OUTPUT": str(work_dir / "output"),
+    }
+    result = subprocess.run(["bash", "-c", step["run"]], cwd=work_dir, capture_output=True, text=True, env=env)
+    assert result.returncode == 0, result.stderr
+    assert (work_dir / "output").read_text().strip() == "pr_number=40"
+
+    env["HEAD_SHA"] = "b" * 40
+    gh.write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "${@: -1}" == *length ]]; then printf "0\\n"; else printf "null\\n"; fi\n',
+        encoding="utf-8",
+    )
+    result = subprocess.run(["bash", "-c", step["run"]], cwd=work_dir, capture_output=True, text=True, env=env)
+    assert result.returncode == 1
+    assert "找到 0 个候选" in result.stdout
+
+
 def test_dependency_merge_covers_every_dependabot_group_including_major_updates():
     allowed = set(_dependency_policy()["allowed_groups"])
     config = yaml.safe_load((REPO / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
@@ -388,9 +459,9 @@ def test_dependency_merge_required_checks_cover_all_ci_jobs():
     assert set(_dependency_policy()["required_checks"]) == expected
 
 
-def test_dependency_merge_codeql_allows_documented_skip_states():
-    optional = {entry["name"]: entry for entry in _dependency_policy()["optional_checks"]}
-    assert set(optional["CodeQL"]["allow_conclusions"]) == {"SKIPPED", "NEUTRAL"}
+def test_dependency_merge_checks_are_all_required_ci_jobs():
+    optional = _dependency_policy().get("optional_checks")
+    assert optional is None
 
 
 def test_dependency_merge_app_permissions_match_registration_manifest():
@@ -423,9 +494,13 @@ def test_dependency_merge_has_single_writer_and_main_only_execution():
     workflow = load_workflow("dependency-merge.yml")
     events = workflow[True]
     assert set(events) == {"workflow_run", "workflow_dispatch"}
+    assert "schedule" not in events
+    assert "schedule" not in workflow["jobs"]["merge"]
     assert events["workflow_run"]["workflows"] == ["CI"]
     assert events["workflow_dispatch"]["inputs"]["dry_run"]["default"] is True
-    assert workflow["concurrency"] == {"group": "dependency-merge", "cancel-in-progress": False}
+    assert "concurrency" not in workflow
+    merge_group = workflow["jobs"]["merge"]["concurrency"]["group"]
+    assert merge_group == "dependency-merge-${{ needs.prepare.outputs.pr_number }}"
 
     checkout = workflow["jobs"]["merge"]["steps"][0]
     assert checkout["with"] == {"ref": "main", "persist-credentials": False}
@@ -444,9 +519,13 @@ def test_dependency_merge_only_subscribes_to_allowed_dependabot_groups_and_autom
         for group in allowed_groups
         for pattern in (f"dependabot/**/{group}", f"dependabot/**/{group}-[0-9a-f]+")
     } | {"automation/release-state", "automation/mihomo-kernel"}
-    assert "github.event.workflow_run.head_repository.full_name == github.repository" in workflow["jobs"]["merge"]["if"]
-    assert "github.event.workflow_run.actor.login == 'dependabot[bot]'" in workflow["jobs"]["merge"]["if"]
-    assert "github.event.workflow_run.actor.login == 'ruleset-deps-merger[bot]'" in workflow["jobs"]["merge"]["if"]
+    prepare_if = workflow["jobs"]["prepare"]["if"]
+    assert "github.event.workflow_run.head_repository.full_name == github.repository" in prepare_if
+    assert "github.event.workflow_run.actor.login == 'dependabot[bot]'" in prepare_if
+    assert "github.event.workflow_run.actor.login == 'ruleset-deps-merger[bot]'" in prepare_if
+    merge_if = workflow["jobs"]["merge"]["if"]
+    assert "success()" in merge_if
+    assert "needs.prepare.outputs.pr_number" in merge_if
     assert workflow["name"] == "ruleset-deps-merger"
     assert next(
         step for step in workflow["jobs"]["merge"]["steps"] if step.get("id") == "app-token"
@@ -459,7 +538,6 @@ def _run_dependency_merge_step(
     head_branch,
     head_sha="a" * 40,
     event_name="workflow_run",
-    reconcile="false",
     dry_run="true",
 ):
     script = load_workflow("dependency-merge.yml")["jobs"]["merge"]["steps"][-1]["run"]
@@ -483,25 +561,30 @@ def _run_dependency_merge_step(
             "HEAD_BRANCH": head_branch,
             "HEAD_SHA": head_sha,
             "DRY_RUN": dry_run,
-            "RECONCILE": reconcile,
         },
     )
     return result, log.read_text(encoding="utf-8") if log.exists() else ""
 
 
 @pytest.mark.parametrize(
-    ("pr_number", "head_branch", "expected", "forbidden"),
+    ("pr_number", "head_branch"),
     [
-        ("40", "dependabot/uv/python-dependencies", "--pr-number 40", "--head-branch"),
-        ("", "dependabot/uv/python-dependencies", "--head-branch dependabot/uv/python-dependencies", "--pr-number"),
-        ("40", "", "--pr-number 40", "--head-branch"),
+        ("40", "dependabot/uv/python-dependencies"),
+        ("40", ""),
     ],
 )
-def test_dependency_merge_step_selects_one_pr_locator(work_dir, pr_number, head_branch, expected, forbidden):
+def test_dependency_merge_step_requires_resolved_pr_number(work_dir, pr_number, head_branch):
     result, log = _run_dependency_merge_step(work_dir, pr_number, head_branch)
     assert result.returncode == 0, result.stderr
-    assert expected in log
-    assert forbidden not in log
+    assert f"--pr-number {pr_number}" in log
+    assert "--head-branch" not in log
+
+
+def test_dependency_merge_step_rejects_empty_pr_number(work_dir):
+    result, log = _run_dependency_merge_step(work_dir, "", "dependabot/uv/python-dependencies")
+    assert result.returncode == 1
+    assert log == ""
+    assert "prepare 未输出有效 PR 编号" in result.stdout
 
 
 def test_dependency_merge_step_omits_empty_head_sha(work_dir):
@@ -515,7 +598,7 @@ def test_dependency_merge_step_rejects_missing_pr_locator(work_dir):
     result, log = _run_dependency_merge_step(work_dir, "", "")
     assert result.returncode == 1
     assert log == ""
-    assert "未提供 PR 编号或 head 分支" in result.stdout
+    assert "prepare 未输出有效 PR 编号" in result.stdout
 
 
 def test_dependency_merge_step_rejects_workflow_run_empty_head_sha(work_dir):
@@ -533,36 +616,41 @@ def test_dependency_merge_manual_single_pr_has_no_retry(work_dir):
     assert "--wait-budget" not in log
 
 
-def test_dependency_merge_manual_reconcile_passes_arguments(work_dir):
-    result, log = _run_dependency_merge_step(
-        work_dir,
-        "",
-        "",
-        event_name="workflow_dispatch",
-        head_sha="",
-        reconcile="true",
-        dry_run="true",
+def test_dependency_merge_workflow_has_no_reconciliation_or_polling():
+    workflow = load_workflow("dependency-merge.yml")
+    dispatch = workflow[True]["workflow_dispatch"]["inputs"]
+    assert set(dispatch) == {"pr_number", "head_sha", "dry_run"}
+    step = workflow["jobs"]["merge"]["steps"][-1]
+    assert "RECONCILE" not in step["env"]
+    assert "--reconcile" not in step["run"]
+    assert "while " not in step["run"]
+    assert "until " not in step["run"]
+
+
+def test_dependency_merge_failure_notification_reuses_open_alert(work_dir):
+    workflow = load_workflow("dependency-merge.yml")
+    notify = workflow["jobs"]["notify-on-failure"]
+    assert notify["needs"] == ["prepare", "merge"]
+    assert notify["if"] == "always() && (needs.prepare.result == 'failure' || needs.merge.result == 'failure')"
+    assert notify["permissions"] == {"issues": "write"}
+    step = notify["steps"][0]
+    gh = work_dir / "gh"
+    gh.write_text(
+        '#!/usr/bin/env bash\nprintf "%s %s\\n" "$1" "$2" >> gh-calls.txt\n'
+        'if [[ "$1 $2" == "issue list" ]]; then printf "42\\n"; fi\n',
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", step["run"]], cwd=work_dir, capture_output=True, text=True,
+        env={
+            **os.environ, "PATH": f"{work_dir}{os.pathsep}{os.environ['PATH']}",
+            "GH_TOKEN": "token", "GH_REPO": "owner/repo", "PR_NUMBER": "40", "HEAD_SHA": "a" * 40,
+            "RUN_URL": "https://example.test/run/1",
+        },
     )
     assert result.returncode == 0, result.stderr
-    assert log.startswith("run --no-sync python ")
-    assert "--reconcile" in log
-    assert "--dry-run true" in log
-    assert "--head-sha" not in log
-    assert "--wait-attempts" not in log
-
-
-def test_dependency_merge_step_rejects_reconcile_head_sha(work_dir):
-    result, log = _run_dependency_merge_step(
-        work_dir,
-        "",
-        "",
-        event_name="workflow_dispatch",
-        reconcile="true",
-        dry_run="false",
-    )
-    assert result.returncode == 1
-    assert log == ""
-    assert "提供 head_sha 时必须指定 pr_number" in result.stdout
+    assert (work_dir / "gh-calls.txt").read_text().splitlines() == ["issue list", "issue comment"]
 
 
 def test_ci_generated_artifact_gate_derives_paths_from_config():
