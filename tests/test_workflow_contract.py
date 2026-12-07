@@ -390,7 +390,7 @@ def test_ci_analysis_jobs_are_in_the_same_run_as_merge_checks():
 
 def test_dependency_merge_serializes_writes_per_resolved_pr():
     workflow = load_workflow("dependency-merge.yml")
-    assert "queue" not in workflow["concurrency"]
+    assert "concurrency" not in workflow
     assert workflow["jobs"]["merge"]["concurrency"] == {
         "group": "dependency-merge-${{ needs.prepare.outputs.pr_number }}",
         "cancel-in-progress": False,
@@ -498,11 +498,9 @@ def test_dependency_merge_has_single_writer_and_main_only_execution():
     assert "schedule" not in workflow["jobs"]["merge"]
     assert events["workflow_run"]["workflows"] == ["CI"]
     assert events["workflow_dispatch"]["inputs"]["dry_run"]["default"] is True
-    expected_group = (
-        "dependency-merge-event-"
-        "${{ github.event.workflow_run.pull_requests[0].number || inputs.pr_number }}"
-    )
-    assert workflow["concurrency"]["group"] == expected_group
+    assert "concurrency" not in workflow
+    merge_group = workflow["jobs"]["merge"]["concurrency"]["group"]
+    assert merge_group == "dependency-merge-${{ needs.prepare.outputs.pr_number }}"
 
     checkout = workflow["jobs"]["merge"]["steps"][0]
     assert checkout["with"] == {"ref": "main", "persist-credentials": False}
@@ -521,9 +519,13 @@ def test_dependency_merge_only_subscribes_to_allowed_dependabot_groups_and_autom
         for group in allowed_groups
         for pattern in (f"dependabot/**/{group}", f"dependabot/**/{group}-[0-9a-f]+")
     } | {"automation/release-state", "automation/mihomo-kernel"}
-    assert "github.event.workflow_run.head_repository.full_name == github.repository" in workflow["jobs"]["merge"]["if"]
-    assert "github.event.workflow_run.actor.login == 'dependabot[bot]'" in workflow["jobs"]["merge"]["if"]
-    assert "github.event.workflow_run.actor.login == 'ruleset-deps-merger[bot]'" in workflow["jobs"]["merge"]["if"]
+    prepare_if = workflow["jobs"]["prepare"]["if"]
+    assert "github.event.workflow_run.head_repository.full_name == github.repository" in prepare_if
+    assert "github.event.workflow_run.actor.login == 'dependabot[bot]'" in prepare_if
+    assert "github.event.workflow_run.actor.login == 'ruleset-deps-merger[bot]'" in prepare_if
+    merge_if = workflow["jobs"]["merge"]["if"]
+    assert "success()" in merge_if
+    assert "needs.prepare.outputs.pr_number" in merge_if
     assert workflow["name"] == "ruleset-deps-merger"
     assert next(
         step for step in workflow["jobs"]["merge"]["steps"] if step.get("id") == "app-token"
@@ -565,18 +567,24 @@ def _run_dependency_merge_step(
 
 
 @pytest.mark.parametrize(
-    ("pr_number", "head_branch", "expected", "forbidden"),
+    ("pr_number", "head_branch"),
     [
-        ("40", "dependabot/uv/python-dependencies", "--pr-number 40", "--head-branch"),
-        ("", "dependabot/uv/python-dependencies", "--head-branch dependabot/uv/python-dependencies", "--pr-number"),
-        ("40", "", "--pr-number 40", "--head-branch"),
+        ("40", "dependabot/uv/python-dependencies"),
+        ("40", ""),
     ],
 )
-def test_dependency_merge_step_selects_one_pr_locator(work_dir, pr_number, head_branch, expected, forbidden):
+def test_dependency_merge_step_requires_resolved_pr_number(work_dir, pr_number, head_branch):
     result, log = _run_dependency_merge_step(work_dir, pr_number, head_branch)
     assert result.returncode == 0, result.stderr
-    assert expected in log
-    assert forbidden not in log
+    assert f"--pr-number {pr_number}" in log
+    assert "--head-branch" not in log
+
+
+def test_dependency_merge_step_rejects_empty_pr_number(work_dir):
+    result, log = _run_dependency_merge_step(work_dir, "", "dependabot/uv/python-dependencies")
+    assert result.returncode == 1
+    assert log == ""
+    assert "prepare 未输出有效 PR 编号" in result.stdout
 
 
 def test_dependency_merge_step_omits_empty_head_sha(work_dir):
@@ -590,7 +598,7 @@ def test_dependency_merge_step_rejects_missing_pr_locator(work_dir):
     result, log = _run_dependency_merge_step(work_dir, "", "")
     assert result.returncode == 1
     assert log == ""
-    assert "未提供 PR 编号或 head 分支" in result.stdout
+    assert "prepare 未输出有效 PR 编号" in result.stdout
 
 
 def test_dependency_merge_step_rejects_workflow_run_empty_head_sha(work_dir):

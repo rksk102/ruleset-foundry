@@ -651,15 +651,15 @@ def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None, load_changed
     if base != config.base_branch:
         return decide(BLOCK_KIND, f"base 分支 {base} 不是 {config.base_branch}")
 
-    if pr.get("isDraft"):
-        return decide(BLOCK_KIND, "PR 仍为 Draft")
-
     same_repo, repo_reason = _same_repository(pr, config.repository)
     if not same_repo:
         return decide(BLOCK_KIND, repo_reason)
 
     if expected_sha is not None and head_sha != expected_sha:
         return decide(WAIT_KIND, f"过期事件: head SHA 已变化，期望 {expected_sha}，当前 {head_sha}；不修改当前授权")
+
+    if pr.get("isDraft"):
+        return decide(BLOCK_KIND, "PR 仍为 Draft")
 
     auto_merge = pr.get("autoMergeRequest")
     own_auto_merge = False
@@ -703,7 +703,7 @@ def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None, load_changed
     if mergeable == "CONFLICTING":
         return decide(BLOCK_KIND, "mergeable=CONFLICTING，存在冲突")
     if mergeable not in ("MERGEABLE", "UNKNOWN"):
-        return decide(WAIT_KIND, f"mergeable={mergeable}，暂不能登记")
+        return decide(WAIT_KIND, f"mergeable={mergeable}，暂不能合并")
 
     rollup, source_reason = load_checks() if load_checks is not None else ((), "")
     verified_states = rollup_states(rollup, config)
@@ -714,7 +714,7 @@ def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None, load_changed
         return decide(WAIT_KIND, source_reason)
     if own_auto_merge:
         return decide(
-            MERGE_KIND, f"本 App 已为 head {head_sha} 登记原生 auto-merge，等待 GitHub 合并",
+            MERGE_KIND, f"本 App 的旧原生授权已按当前 HEAD {head_sha} 重新核验，改为一次性服务端合并",
             group=group,
             automation=automation is not None,
             auto_merge_enabled=True,
@@ -753,19 +753,26 @@ def merge_current_pr(gh, decision):
     if current.get("headRefOid") != decision.head_sha:
         raise GhError(f"PR #{decision.pr_number} 写入前 HEAD 已变化")
     _revoke_own_auto_merge(gh, current, decision.head_sha)
+    merge_error = None
     try:
         gh.merge_pr(decision.pr_number, decision.head_sha)
-    except GhError:
-        # 响应丢失后只读确认，避免在结果未知时重发合并或撤销授权。
+    except GhError as exc:
+        merge_error = exc
+    try:
         fresh = gh.view_pr(decision.pr_number)
-    else:
-        fresh = gh.view_pr(decision.pr_number)
-    if fresh.get("state") != "MERGED" or fresh.get("headRefOid") != decision.head_sha:
-        raise GhError(f"PR #{decision.pr_number} 服务端合并后未确认精确 HEAD 的 MERGED")
-    if decision.auto_merge_enabled:
-        decision.auto_merge_enabled = False
-        decision.reason = f"本 App 的旧授权已按当前 HEAD {decision.head_sha} 重新核验，改为一次性服务端合并"
-    decision.merged = True
+    except GhError as read_exc:
+        if merge_error is not None:
+            raise GhError(f"{merge_error}；合并后回读失败: {read_exc}") from merge_error
+        raise
+    if fresh.get("state") == "MERGED" and fresh.get("headRefOid") == decision.head_sha:
+        if decision.auto_merge_enabled:
+            decision.auto_merge_enabled = False
+            decision.reason = f"本 App 的旧授权已按当前 HEAD {decision.head_sha} 重新核验，改为一次性服务端合并"
+        decision.merged = True
+        return
+    if merge_error is not None:
+        raise GhError(f"{merge_error}；回读未确认精确 HEAD 的 MERGED") from merge_error
+    raise GhError(f"PR #{decision.pr_number} 服务端合并后未确认精确 HEAD 的 MERGED")
 
 
 def _load_verified_checks(gh, config, pr):
@@ -825,7 +832,7 @@ def process_pr(gh, config, pr, expected_sha=None, dry_run=False):
             raise GhError(f"{exc}；撤销本 App 的 auto-merge 请求也失败: {revoke_exc}") from exc
         suffix = "；已撤销并确认本 App 的旧授权" if revoked else ""
         raise GhError(f"{exc}{suffix}") from exc
-    if decision.kind == BLOCK_KIND and not decision.reason.startswith("过期事件") and not dry_run:
+    if decision.kind in (BLOCK_KIND, WAIT_KIND) and not decision.reason.startswith("过期事件") and not dry_run:
         try:
             if _revoke_own_auto_merge(gh, pr, decision.head_sha):
                 decision.reason += "；已撤销本 App 的原生 auto-merge 请求"

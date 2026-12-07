@@ -33,10 +33,6 @@ on:  # zizmor: ignore[dangerous-triggers] 仅执行 main 代码并通过 App API
 
 permissions: {}
 
-concurrency:
-  group: dependency-merge-event-${{ github.event.workflow_run.pull_requests[0].number || inputs.pr_number }}
-  cancel-in-progress: false
-
 jobs:
   prepare:
     name: "解析合并目标"
@@ -94,14 +90,7 @@ jobs:
     concurrency:
       group: dependency-merge-${{ needs.prepare.outputs.pr_number }}
       cancel-in-progress: false
-    if: >-
-      success() &&
-      github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.event == 'pull_request' &&
-       github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_repository.full_name == github.repository &&
-       (github.event.workflow_run.actor.login == 'dependabot[bot]' ||
-        github.event.workflow_run.actor.login == 'ruleset-deps-merger[bot]'))
+    if: success() && needs.prepare.outputs.pr_number != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -147,14 +136,11 @@ jobs:
           if [ -n "${HEAD_SHA:-}" ]; then
             args+=(--head-sha "$HEAD_SHA")
           fi
-          if [ -n "${PR_NUMBER:-}" ]; then
-            args+=(--pr-number "$PR_NUMBER")
-          elif [ -n "${HEAD_BRANCH:-}" ]; then
-            args+=(--head-branch "$HEAD_BRANCH")
-          else
-            echo "::error::workflow_run 未提供 PR 编号或 head 分支"
+          if [ -z "${PR_NUMBER:-}" ]; then
+            echo "::error::prepare 未输出有效 PR 编号，拒绝按分支回退"
             exit 1
           fi
+          args+=(--pr-number "$PR_NUMBER")
           uv run --no-sync python scripts/dependency_merge.py "${args[@]}"
 
   notify-on-failure:

@@ -525,6 +525,49 @@ def test_stale_event_with_policy_block_never_revokes_current_request():
     assert not [call for call in fake.calls if call[0] == "api"]
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [{"isDraft": True}, {"mergeable": "CONFLICTING"}, {"reviewDecision": "CHANGES_REQUESTED"}],
+)
+def test_stale_event_precedes_every_write_triggering_policy(overrides):
+    pr = make_pr(autoMergeRequest=own_request(), **overrides)
+
+    decision, fake = run_pr(pr, dry_run=False, expected_sha=OTHER_SHA)
+
+    assert decision.kind == dm.WAIT_KIND
+    assert "过期事件" in decision.reason
+    assert fake.prs[40]["autoMergeRequest"] == own_request()
+    assert merge_calls(fake) == []
+
+
+def test_current_head_pending_legacy_request_is_migrated_then_waits():
+    pr = make_pr(autoMergeRequest=own_request())
+    replace_check(pr, "test", check("test", status="IN_PROGRESS", conclusion=None))
+    fake = FakeGh([pr], run_overrides={"status": "in_progress", "conclusion": None})
+
+    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, head_sha=SHA, dry_run=False)
+
+    assert decision.kind == dm.WAIT_KIND
+    assert fake.prs[40]["autoMergeRequest"] is None
+    assert merge_calls(fake) == [["pr", "merge", "40", "--repo", REPO, "--disable-auto"]]
+    assert not [call for call in fake.calls if call[0] == "api" and call[1].endswith("/merge")]
+
+
+def test_merge_api_denial_preserves_original_error():
+    class DeniedGh(FakeGh):
+        def _merge(self, cmd):
+            if cmd[0] == "api" and cmd[1].endswith("/merge"):
+                raise dm.GhError("GitHub 405: Required status check is expected")
+            return super()._merge(cmd)
+
+    fake = DeniedGh([make_pr()])
+
+    with pytest.raises(dm.GhError, match="GitHub 405"):
+        dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
+
+    assert fake.prs[40]["state"] == "OPEN"
+
+
 def test_renamed_file_checks_both_old_and_new_paths():
     allowed = dm.parse_config({
         **copy.deepcopy(CONFIG_DATA),
