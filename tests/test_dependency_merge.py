@@ -1129,11 +1129,17 @@ def test_real_cli_author_with_matching_rest_bot_is_mergeable():
     ids=["other-bot-id", "same-id-human"],
 )
 def test_internal_author_requires_the_target_bot_identity(author):
-    fake = FakeGh([automation_pr()], author_overrides={40: author})
+    fake = FakeGh(
+        [automation_pr(author={"login": "app/ruleset-deps-merger", "is_bot": True})],
+        author_overrides={40: author},
+    )
 
     decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40)
 
     assert decision.kind == dm.BLOCK_KIND
+    assert "自动化 PR 作者身份不是目标 Bot" in decision.reason
+    identity_call = ["api", f"repos/{REPO}/pulls/40", "--method", "GET"]
+    assert identity_call in fake.calls
     assert not [call for call in fake.calls if "/compare/" in call[1]]
     assert not [call for call in fake.calls if "/check-runs" in call[1]]
     assert merge_calls(fake) == []
@@ -1543,7 +1549,7 @@ def test_main_block_is_exit_zero(work_dir):
 
 @pytest.mark.parametrize(("dry_run", "expected"), [("false", 1), ("true", 0)])
 def test_internal_author_block_fails_real_evaluation_but_not_dry_run(work_dir, dry_run, expected):
-    pr = make_pr(headRefName="automation/release-state")
+    pr = automation_pr(author={"login": "app/ruleset-deps-merger", "is_bot": True})
     fake = FakeGh([pr], author_overrides={40: {**AUTOMATION_AUTHOR, "id": AUTOMATION_AUTHOR_ID + 1}})
 
     code = dm.main(
