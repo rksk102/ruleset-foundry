@@ -440,6 +440,26 @@ def test_automation_files_are_bound_to_captured_base_and_head_commits():
     assert not [call for call in fake.calls if call[:2] == ["pr", "diff"]]
 
 
+@pytest.mark.parametrize(
+    ("override", "reason"),
+    [({"baseRefName": "other"}, "base 分支已变化"), ({"baseRefOid": OTHER_SHA}, "base SHA 已变化")],
+    ids=["base-branch", "base-commit"],
+)
+def test_merge_refuses_a_base_change_after_evaluation(override, reason):
+    class ChangedBaseGh(FakeGh):
+        def _view(self, cmd):
+            if len(self.calls) > 2:
+                self.prs[40].update(override)
+            return super()._view(cmd)
+
+    fake = ChangedBaseGh([automation_pr()], changed_files={SHA: ["README.md"]})
+
+    with pytest.raises(dm.GhError, match=reason):
+        dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
+
+    assert merge_calls(fake) == []
+
+
 def test_merge_refuses_to_modify_a_newer_head():
     class ChangedHeadGh(FakeGh):
         def __init__(self, *args, **kwargs):

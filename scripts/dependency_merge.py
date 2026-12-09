@@ -138,6 +138,8 @@ class Decision:
     checks: dict[str, str] = field(default_factory=dict)
     already_merged: bool = False
     merged: bool = False
+    base_ref_name: str = ""
+    base_sha: str = ""
     group: str = ""
     automation: bool = False
 
@@ -673,6 +675,8 @@ def evaluate_pr(
             head_sha=head_sha,
             checks=dict(observed_states),
             automation=automation is not None and pr.get("state") == "OPEN",
+            base_ref_name=pr.get("baseRefName", ""),
+            base_sha=pr.get("baseRefOid", ""),
             **kwargs,
         )
 
@@ -777,6 +781,10 @@ def merge_current_pr(gh, decision):
     current = gh.view_pr(decision.pr_number)
     if current.get("headRefOid") != decision.head_sha:
         raise GhError(f"PR #{decision.pr_number} 写入前 HEAD 已变化")
+    if current.get("baseRefName") != decision.base_ref_name:
+        raise GhError(f"PR #{decision.pr_number} 写入前 base 分支已变化")
+    if current.get("baseRefOid") != decision.base_sha:
+        raise GhError(f"PR #{decision.pr_number} 写入前 base SHA 已变化")
     if _own_auto_merge_request(current):
         raise GhError(f"PR #{decision.pr_number} 写入前仍存在本 App 的旧原生 auto-merge 请求")
     merge_error = None
