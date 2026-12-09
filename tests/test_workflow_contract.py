@@ -631,8 +631,18 @@ def test_dependency_merge_failure_notification_reuses_open_alert(work_dir):
     workflow = load_workflow("dependency-merge.yml")
     notify = workflow["jobs"]["notify-on-failure"]
     assert notify["needs"] == ["prepare", "merge"]
-    assert notify["if"] == "always() && (needs.prepare.result == 'failure' || needs.merge.result == 'failure')"
+    notify_if = notify["if"].replace("\n", " ")
+    assert notify_if == (
+        "always() && (github.event_name == 'workflow_run' || inputs.dry_run == false) && "
+        "(needs.prepare.result == 'failure' || needs.merge.result == 'failure')"
+    )
     assert notify["permissions"] == {"issues": "write"}
+    assert workflow["jobs"]["merge"]["steps"][-1]["env"]["DRY_RUN"] == (
+        "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}"
+    )
+    assert workflow["jobs"]["merge"]["steps"][-1]["env"]["HEAD_SHA"] == (
+        "${{ github.event.workflow_run.head_sha || inputs.head_sha }}"
+    )
     step = notify["steps"][0]
     gh = work_dir / "gh"
     gh.write_text(
@@ -651,6 +661,33 @@ def test_dependency_merge_failure_notification_reuses_open_alert(work_dir):
     )
     assert result.returncode == 0, result.stderr
     assert (work_dir / "gh-calls.txt").read_text().splitlines() == ["issue list", "issue comment"]
+
+
+def test_dependency_merge_failure_alert_records_missing_target_without_guessing(work_dir):
+    step = load_workflow("dependency-merge.yml")["jobs"]["notify-on-failure"]["steps"][0]
+    gh = work_dir / "gh"
+    gh.write_text(
+        '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> gh-calls.txt\n'
+        'if [ "$1 $2" = "issue create" ]; then printf "%s\\n" "$6" >> gh-body.txt; fi\n',
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", step["run"]], cwd=work_dir, capture_output=True, text=True,
+        env={
+            **os.environ, "PATH": f"{work_dir}{os.pathsep}{os.environ['PATH']}",
+            "GH_TOKEN": "token", "GH_REPO": "owner/repo", "PR_NUMBER": "", "HEAD_SHA": "",
+            "RUN_URL": "https://example.test/run/1",
+        },
+    )
+
+    assert result.returncode == 0, result.stderr
+    calls = (work_dir / "gh-calls.txt").read_text(encoding="utf-8").splitlines()
+    assert calls[0].startswith("issue list --state open")
+    assert calls[1].startswith("issue create --title ")
+    body = (work_dir / "gh-body.txt").read_text(encoding="utf-8")
+    assert "PR: 未知" in body
+    assert "HEAD: 未知" in body
 
 
 def test_ci_generated_artifact_gate_derives_paths_from_config():

@@ -1,5 +1,6 @@
 import copy
 import json
+import re
 import subprocess
 
 import dependency_merge as dm
@@ -12,12 +13,14 @@ OTHER_SHA = "b" * 40
 NESTED_BRANCH = "dependabot/uv/project/python-dependencies-1234abcd"
 MAJOR_BRANCH = "dependabot/uv/project/python-dependencies-major-1234abcd"
 BASE_SHA = "d" * 40
+AUTOMATION_AUTHOR_ID = 353460148
+AUTOMATION_AUTHOR = {"login": "ruleset-deps-merger[bot]", "id": AUTOMATION_AUTHOR_ID, "type": "Bot"}
 
 CONFIG_DATA = {
     "repository": REPO,
     "base_branch": "main",
     "allowed_authors": ["app/dependabot", "dependabot[bot]"],
-    "automation_actor": "app/ruleset-deps-merger[bot]",
+    "automation_author_id": AUTOMATION_AUTHOR_ID,
     "automation_prs": [
         {
             "head_branch": "automation/release-state",
@@ -150,7 +153,7 @@ class FakeGh:
     """gh 命令边界替身；只实现本模块用到的调用，不访问网络。"""
 
     def __init__(self, prs=(), check_pages=None, run_overrides=None, job_pages=None,
-                 changed_files=None):
+                 changed_files=None, author_overrides=None, identity_overrides=None):
         self.prs = {int(pr["number"]): copy.deepcopy(pr) for pr in prs}
         self.check_pages = check_pages
         self.run_overrides = run_overrides or {}
@@ -158,6 +161,8 @@ class FakeGh:
         self.calls = []
         self.failures = []
         self.changed_files = changed_files or {}
+        self.author_overrides = author_overrides or {}
+        self.identity_overrides = identity_overrides or {}
 
     def fail_when(self, predicate):
         self.failures.append(predicate)
@@ -182,6 +187,16 @@ class FakeGh:
 
     def _api(self, cmd):
         endpoint = cmd[1]
+        if re.fullmatch(r"repos/[^/]+/[^/]+/pulls/[1-9][0-9]*", endpoint):
+            assert cmd[2:4] == ["--method", "GET"]
+            number = int(endpoint.rsplit("/", 1)[1])
+            pr = self.prs[number]
+            return json.dumps({
+                "number": number,
+                "head": {"sha": pr["headRefOid"]},
+                "user": copy.deepcopy(self.author_overrides.get(number, AUTOMATION_AUTHOR)),
+                **copy.deepcopy(self.identity_overrides.get(number, {})),
+            })
         if "/compare/" in endpoint:
             base, _, head = endpoint.split("/compare/", 1)[1].partition("...")
             files = self.changed_files.get(head, [])
@@ -425,6 +440,26 @@ def test_automation_files_are_bound_to_captured_base_and_head_commits():
     assert not [call for call in fake.calls if call[:2] == ["pr", "diff"]]
 
 
+@pytest.mark.parametrize(
+    ("override", "reason"),
+    [({"baseRefName": "other"}, "base 分支已变化"), ({"baseRefOid": OTHER_SHA}, "base SHA 已变化")],
+    ids=["base-branch", "base-commit"],
+)
+def test_merge_refuses_a_base_change_after_evaluation(override, reason):
+    class ChangedBaseGh(FakeGh):
+        def _view(self, cmd):
+            if len(self.calls) > 2:
+                self.prs[40].update(override)
+            return super()._view(cmd)
+
+    fake = ChangedBaseGh([automation_pr()], changed_files={SHA: ["README.md"]})
+
+    with pytest.raises(dm.GhError, match=reason):
+        dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
+
+    assert merge_calls(fake) == []
+
+
 def test_merge_refuses_to_modify_a_newer_head():
     class ChangedHeadGh(FakeGh):
         def __init__(self, *args, **kwargs):
@@ -544,6 +579,7 @@ def test_renamed_file_checks_both_old_and_new_paths():
             author={"login": "app/ruleset-deps-merger[bot]"},
         ),
         allowed,
+        load_automation_author=lambda: (AUTOMATION_AUTHOR_ID, "Bot"),
         load_changed_files=lambda: gh.changed_files(BASE_SHA, SHA),
     )
 
@@ -596,22 +632,49 @@ def test_automation_compare_with_moved_base_is_rejected():
 
 def test_legacy_config_without_automation_keys_still_loads(work_dir):
     data = copy.deepcopy(CONFIG_DATA)
-    data.pop("automation_actor")
+    data.pop("automation_author_id")
     data.pop("automation_prs")
     path = write_config(work_dir, data)
 
     config = dm.load_config(path)
 
     assert config.automation_prs == ()
+    assert config.automation_author_id is None
 
 
-def test_automation_policies_require_an_actor(work_dir):
+def test_automation_policies_require_an_author_id(work_dir):
     data = copy.deepcopy(CONFIG_DATA)
-    data.pop("automation_actor")
+    data.pop("automation_author_id")
     path = write_config(work_dir, data)
 
-    with pytest.raises(dm.MergeConfigError, match="automation_actor"):
+    with pytest.raises(dm.MergeConfigError, match="automation_author_id"):
         dm.load_config(path)
+
+
+@pytest.mark.parametrize("value", ["353460148", True, 0, -1, 1.5])
+def test_automation_author_id_must_be_a_positive_integer(work_dir, value):
+    data = {**copy.deepcopy(CONFIG_DATA), "automation_author_id": value}
+
+    with pytest.raises(dm.MergeConfigError, match="automation_author_id"):
+        dm.load_config(write_config(work_dir, data))
+
+
+def test_explicit_null_author_id_is_rejected_even_without_automation_policies(work_dir):
+    data = copy.deepcopy(CONFIG_DATA)
+    data.pop("automation_prs")
+    data["automation_author_id"] = None
+
+    with pytest.raises(dm.MergeConfigError, match="automation_author_id"):
+        dm.load_config(write_config(work_dir, data))
+
+
+def test_removed_automation_actor_must_be_migrated(work_dir):
+    data = copy.deepcopy(CONFIG_DATA)
+    data.pop("automation_author_id")
+    data["automation_actor"] = "app/ruleset-deps-merger[bot]"
+
+    with pytest.raises(dm.MergeConfigError, match="automation_author_id"):
+        dm.load_config(write_config(work_dir, data))
 
 
 def test_merge_response_loss_is_recovered_by_readback():
@@ -1047,7 +1110,7 @@ def test_unconfigured_dependabot_group_is_rejected():
 def test_trusted_automation_pr_uses_its_own_actor_and_file_policy():
     pr = make_pr(
         headRefName="automation/release-state",
-        author={"login": "ruleset-deps-merger[bot]"},
+        author={"login": "app/ruleset-deps-merger", "is_bot": True},
     )
     fake = FakeGh([pr], changed_files={SHA: ["README.md", "state/release.sha256"]})
 
@@ -1060,6 +1123,168 @@ def test_trusted_automation_pr_uses_its_own_actor_and_file_policy():
     assert len(compare) == 1
     assert merge_calls(fake) == [
         ["api", f"repos/{REPO}/pulls/40/merge", "-X", "PUT", "-f", f"sha={SHA}", "-f", "merge_method=merge"]
+    ]
+
+
+def automation_pr(**overrides):
+    return make_pr(headRefName="automation/release-state", **overrides)
+
+
+def test_real_cli_author_with_matching_rest_bot_is_mergeable():
+    pr = automation_pr(author={"login": "app/ruleset-deps-merger", "is_bot": True})
+    fake = FakeGh([pr], changed_files={SHA: ["README.md", "state/release.sha256"]})
+
+    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=True)
+
+    assert decision.kind == dm.MERGE_KIND
+    assert merge_calls(fake) == []
+
+
+@pytest.mark.parametrize(
+    "author",
+    [
+        {"login": "ruleset-deps-merger[bot]", "id": AUTOMATION_AUTHOR_ID + 1, "type": "Bot"},
+        {"login": "unrelated-user", "id": AUTOMATION_AUTHOR_ID, "type": "User"},
+    ],
+    ids=["other-bot-id", "same-id-human"],
+)
+def test_internal_author_requires_the_target_bot_identity(author):
+    fake = FakeGh(
+        [automation_pr(author={"login": "app/ruleset-deps-merger", "is_bot": True})],
+        author_overrides={40: author},
+    )
+
+    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40)
+
+    assert decision.kind == dm.BLOCK_KIND
+    assert "自动化 PR 作者身份不是目标 Bot" in decision.reason
+    identity_call = ["api", f"repos/{REPO}/pulls/40", "--method", "GET"]
+    assert identity_call in fake.calls
+    assert not [call for call in fake.calls if "/compare/" in call[1]]
+    assert not [call for call in fake.calls if "/check-runs" in call[1]]
+    assert merge_calls(fake) == []
+
+
+@pytest.mark.parametrize(
+    ("response", "reason"),
+    [
+        ({"user": None}, "作者对象"),
+        ({"user": {"id": True, "type": "Bot"}}, "作者 ID 或类型"),
+        ({"user": {"id": AUTOMATION_AUTHOR_ID}}, "作者 ID 或类型"),
+        ({"number": 41}, "同一 PR 编号"),
+        ({"head": None}, "HEAD SHA"),
+    ],
+    ids=["missing-user", "boolean-id", "missing-type", "other-pr", "missing-head"],
+)
+def test_invalid_internal_author_response_fails_closed(response, reason):
+    fake = FakeGh([automation_pr()], identity_overrides={40: response})
+
+    with pytest.raises(dm.GhError, match=reason):
+        dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40)
+
+    assert not [call for call in fake.calls if "/compare/" in call[1]]
+    assert merge_calls(fake) == []
+
+
+def test_closed_internal_pr_does_not_fail_real_evaluation(work_dir):
+    fake = FakeGh([automation_pr(state="CLOSED")])
+
+    code = dm.main(
+        ["--config", str(write_config(work_dir)), "--pr-number", "40", "--dry-run", "false"],
+        runner=fake,
+    )
+
+    assert code == 0
+    assert [call[:2] for call in fake.calls] == [["pr", "view"]]
+
+
+def test_internal_author_api_error_exits_nonzero_even_in_dry_run(work_dir):
+    fake = FakeGh([automation_pr()])
+    fake.fail_when(lambda cmd: cmd[0] == "api" and cmd[1].endswith("/pulls/40"))
+
+    code = dm.main(
+        ["--config", str(write_config(work_dir)), "--pr-number", "40", "--dry-run", "true"],
+        runner=fake,
+    )
+
+    assert code == 1
+    assert merge_calls(fake) == []
+
+
+def test_internal_pr_lookup_requires_requested_number():
+    fake = FakeGh([make_pr()])
+    original_view = fake._view
+
+    def mismatched_view(cmd):
+        data = json.loads(original_view(cmd))
+        data["number"] = 41
+        return json.dumps(data)
+
+    fake._view = mismatched_view
+
+    with pytest.raises(dm.GhError, match="请求编号"):
+        dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40)
+
+    assert merge_calls(fake) == []
+
+
+def test_internal_malformed_cli_author_still_requires_rest_identity():
+    fake = FakeGh([automation_pr(author="invalid")], changed_files={SHA: ["README.md"]})
+
+    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=True)
+
+    assert decision.kind == dm.MERGE_KIND
+    assert merge_calls(fake) == []
+
+
+@pytest.mark.parametrize(
+    ("pr", "dry_run", "expected"),
+    [
+        (automation_pr(state="MERGED"), "false", 0),
+        (automation_pr(isDraft=True), "false", 1),
+        (automation_pr(isDraft=True), "true", 0),
+        (automation_pr(mergeable="UNKNOWN"), "true", 0),
+    ],
+    ids=["merged", "draft-real", "draft-dry", "pending-dry"],
+)
+def test_internal_pr_state_preserves_evaluation_and_dry_run_exit_contract(work_dir, pr, dry_run, expected):
+    pr = copy.deepcopy(pr)
+    if pr.get("mergeable") == "UNKNOWN":
+        replace_check(pr, "test", check("test", status="IN_PROGRESS", conclusion=None))
+    fake = FakeGh(
+        [pr], changed_files={SHA: ["README.md"]},
+        run_overrides={"status": "in_progress", "conclusion": None},
+    )
+
+    code = dm.main(
+        ["--config", str(write_config(work_dir)), "--pr-number", "40", "--dry-run", dry_run],
+        runner=fake,
+    )
+
+    assert code == expected
+    assert merge_calls(fake) == []
+
+
+def test_internal_author_head_change_waits_without_later_checks_or_merge():
+    fake = FakeGh([automation_pr()], identity_overrides={40: {"head": {"sha": OTHER_SHA}}})
+
+    decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, head_sha=SHA)
+
+    assert decision.kind == dm.WAIT_KIND
+    assert decision.automation is True
+    assert OTHER_SHA in decision.reason
+    assert not [call for call in fake.calls if "/compare/" in call[1]]
+    assert not [call for call in fake.calls if "/check-runs" in call[1]]
+    assert merge_calls(fake) == []
+
+
+def test_dependabot_does_not_read_internal_author_identity():
+    decision, fake = run_pr(make_pr())
+
+    assert decision.kind == dm.MERGE_KIND
+    assert not [
+        call for call in fake.calls
+        if re.fullmatch(r"repos/[^/]+/[^/]+/pulls/[1-9][0-9]*", call[1])
     ]
 
 
@@ -1080,7 +1305,11 @@ def test_automation_pr_with_unexpected_file_is_blocked_before_ci_or_merge():
 
 def test_dependabot_actor_cannot_use_an_internal_automation_branch():
     pr = make_pr(headRefName="automation/mihomo-kernel")
-    fake = FakeGh([pr], changed_files={SHA: ["config.yaml"]})
+    fake = FakeGh(
+        [pr],
+        author_overrides={40: {"login": "dependabot[bot]", "id": 49699333, "type": "Bot"}},
+        changed_files={SHA: ["config.yaml"]},
+    )
 
     decision = dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=40, dry_run=False)
 
@@ -1336,6 +1565,21 @@ def test_main_block_is_exit_zero(work_dir):
 
     assert code == 0
     assert merge_calls(fake) == []
+
+
+@pytest.mark.parametrize(("dry_run", "expected"), [("false", 1), ("true", 0)])
+def test_internal_author_block_fails_real_evaluation_but_not_dry_run(work_dir, dry_run, expected):
+    pr = automation_pr(author={"login": "app/ruleset-deps-merger", "is_bot": True})
+    fake = FakeGh([pr], author_overrides={40: {**AUTOMATION_AUTHOR, "id": AUTOMATION_AUTHOR_ID + 1}})
+
+    code = dm.main(
+        ["--config", str(write_config(work_dir)), "--pr-number", "40", "--dry-run", dry_run],
+        runner=fake,
+    )
+
+    assert code == expected
+    assert merge_calls(fake) == []
+    assert not [call for call in fake.calls if "/check-runs" in call[1]]
 
 
 def test_main_merge_error_exits_nonzero(work_dir):
