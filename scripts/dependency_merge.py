@@ -87,6 +87,10 @@ class GhError(RuntimeError):
     """gh CLI 调用失败或输出不可解析。"""
 
 
+class StalePrSnapshotError(GhError):
+    """身份复核发现当前 HEAD 已不同于首次评估快照。"""
+
+
 class MergeConfigError(ValueError):
     """dependency-merge 配置缺失或格式错误。"""
 
@@ -114,7 +118,7 @@ class MergeConfig:
     repository: str
     base_branch: str
     allowed_authors: frozenset[str]
-    automation_actor: str
+    automation_author_id: int | None
     automation_prs: tuple[AutomationPolicy, ...]
     allowed_groups: tuple[str, ...]
     required_checks: tuple[str, ...]
@@ -198,15 +202,19 @@ def parse_config(data):
     if not REPOSITORY_RE.fullmatch(repository):
         raise MergeConfigError(f"repository 必须是 owner/repo 形式: {repository}")
     automation_prs = _automation_prs(data.get("automation_prs"))
-    if automation_prs or data.get("automation_actor") is not None:
-        automation_actor = _config_str(data, "automation_actor")
+    if "automation_actor" in data:
+        raise MergeConfigError("配置项 automation_actor 已迁移为 automation_author_id")
+    if automation_prs or "automation_author_id" in data:
+        automation_author_id = data.get("automation_author_id")
+        if type(automation_author_id) is not int or automation_author_id <= 0:
+            raise MergeConfigError("配置项 automation_author_id 必须是正整数 Bot 用户 ID")
     else:
-        automation_actor = ""
+        automation_author_id = None
     return MergeConfig(
         repository=repository,
         base_branch=_config_str(data, "base_branch"),
         allowed_authors=frozenset(_config_str_list(data, "allowed_authors")),
-        automation_actor=automation_actor,
+        automation_author_id=automation_author_id,
         automation_prs=automation_prs,
         allowed_groups=_config_str_list(data, "allowed_groups"),
         required_checks=_config_str_list(data, "required_checks"),
@@ -271,6 +279,31 @@ class Gh:
         return self._json(
             ["pr", "view", str(number), "--repo", self.repository, "--json", ",".join(PR_VIEW_FIELDS)]
         )
+
+    def automation_author(self, number, expected_head_sha):
+        if type(number) is not int or number <= 0:
+            raise GhError("身份读取必须绑定有效的 PR 编号")
+        data = self._json(
+            ["api", f"repos/{self.repository}/pulls/{number}", "--method", "GET"]
+        )
+        if not isinstance(data, dict) or type(data.get("number")) is not int or data["number"] != number:
+            raise GhError(f"PR #{number} 身份响应未绑定同一 PR 编号")
+        head = data.get("head")
+        head_sha = head.get("sha") if isinstance(head, dict) else None
+        if not isinstance(head_sha, str) or not SHA_RE.fullmatch(head_sha):
+            raise GhError(f"PR #{number} 身份响应缺少有效 HEAD SHA")
+        if head_sha != expected_head_sha:
+            raise StalePrSnapshotError(
+                f"PR #{number} 身份复核时 HEAD 已变化，期望 {expected_head_sha}，当前 {head_sha}"
+            )
+        user = data.get("user")
+        if not isinstance(user, dict):
+            raise GhError(f"PR #{number} 身份响应缺少作者对象")
+        author_id = user.get("id")
+        author_type = user.get("type")
+        if type(author_id) is not int or author_id <= 0 or not isinstance(author_type, str):
+            raise GhError(f"PR #{number} 身份响应缺少有效的作者 ID 或类型")
+        return author_id, author_type
 
     def list_open_prs(self, head=None):
         cmd = [
@@ -621,12 +654,16 @@ def _trusted_ci_run(gh, rollup, config, pr):
     return run_id, ""
 
 
-def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None, load_changed_files=None):
+def evaluate_pr(
+    pr, config, expected_sha=None, *,
+    load_checks=None, load_changed_files=None, load_automation_author=None,
+):
     if not isinstance(pr, dict):
         raise GhError("gh 返回的 PR 数据不是对象")
     number = pr.get("number")
     head_sha = pr.get("headRefOid")
     observed_states = rollup_states(pr.get("statusCheckRollup"), config)
+    automation = next((policy for policy in config.automation_prs if policy.head_branch == pr.get("headRefName")), None)
 
     def decide(kind, reason, **kwargs):
         return Decision(
@@ -635,6 +672,7 @@ def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None, load_changed
             pr_number=number,
             head_sha=head_sha,
             checks=dict(observed_states),
+            automation=automation is not None and pr.get("state") == "OPEN",
             **kwargs,
         )
 
@@ -643,6 +681,9 @@ def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None, load_changed
         return decide(MERGE_KIND, "PR 已合并，幂等成功（不重复合并/评论）", already_merged=True)
     if state != "OPEN":
         return decide(BLOCK_KIND, f"PR 状态为 {state}，非 OPEN")
+
+    def stale_wait(reason):
+        return decide(WAIT_KIND, reason)
 
     base = pr.get("baseRefName")
     if base != config.base_branch:
@@ -673,25 +714,34 @@ def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None, load_changed
         return decide(BLOCK_KIND, "审查状态为 CHANGES_REQUESTED")
 
     branch = pr.get("headRefName")
-    automation = next((policy for policy in config.automation_prs if policy.head_branch == branch), None)
-    author = (pr.get("author") or {}).get("login")
-    normalized_author = author.removeprefix("app/") if isinstance(author, str) else author
+    author_data = pr.get("author")
+    author = author_data.get("login") if isinstance(author_data, dict) else None
     if automation is None:
         allowed_actors = {actor.removeprefix("app/") for actor in config.allowed_authors}
+        normalized_author = author.removeprefix("app/") if isinstance(author, str) else author
         if normalized_author not in allowed_actors:
             return decide(BLOCK_KIND, f"作者 {author} 不在允许列表")
         group, branch_reason = allowed_group(branch, config.allowed_groups)
         if group is None:
             return decide(BLOCK_KIND, branch_reason)
     else:
-        if normalized_author != config.automation_actor.removeprefix("app/"):
-            return decide(BLOCK_KIND, f"自动化 PR 作者 {author} 不是 {config.automation_actor}")
         group = automation.group
 
     if not isinstance(head_sha, str) or not SHA_RE.fullmatch(head_sha):
         return decide(BLOCK_KIND, f"无法确认有效 head SHA（{head_sha!r}），拒绝无绑定合并")
 
     if automation is not None:
+        if load_automation_author is None:
+            raise GhError("内部自动化 PR 缺少身份核验入口")
+        try:
+            author_id, author_type = load_automation_author()
+        except StalePrSnapshotError as exc:
+            return stale_wait(str(exc))
+        if author_id != config.automation_author_id or author_type != "Bot":
+            return decide(
+                BLOCK_KIND,
+                f"自动化 PR 作者身份不是目标 Bot（id={author_id}，type={author_type}）",
+            )
         changed_files = load_changed_files() if load_changed_files is not None else ()
         if not changed_files or any(path not in automation.allowed_paths for path in changed_files):
             return decide(BLOCK_KIND, f"自动化 PR 文件超出 {automation.head_branch} 的白名单")
@@ -712,7 +762,6 @@ def evaluate_pr(pr, config, expected_sha=None, *, load_checks=None, load_changed
     return decide(
         MERGE_KIND, f"满足合并条件（分支 {branch}，分组 {group}，head {head_sha}）",
         group=group,
-        automation=automation is not None,
     )
 
 
@@ -780,11 +829,18 @@ def _load_verified_checks(gh, config, pr):
 
 def process_pr(gh, config, pr, expected_sha=None, dry_run=False):
     automation = next((policy for policy in config.automation_prs if policy.head_branch == pr.get("headRefName")), None)
+    number = pr.get("number")
+    if type(number) is not int or number <= 0:
+        raise GhError("PR 编号无效，拒绝无绑定评估")
     decision = evaluate_pr(
         pr,
         config,
         expected_sha=expected_sha,
         load_checks=lambda: _load_verified_checks(gh, config, pr),
+        load_automation_author=(
+            (lambda: gh.automation_author(number, pr["headRefOid"]))
+            if automation is not None else None
+        ),
         load_changed_files=(
             (lambda: gh.changed_files(pr.get("baseRefOid"), pr.get("headRefOid")))
             if automation is not None else None
@@ -804,7 +860,10 @@ def process_pr(gh, config, pr, expected_sha=None, dry_run=False):
 
 def _locate_pr(gh, pr_number, head_branch, head_sha):
     if pr_number is not None:
-        return gh.view_pr(pr_number)
+        pr = gh.view_pr(pr_number)
+        if not isinstance(pr, dict) or pr.get("number") != pr_number:
+            raise GhError("PR 查询响应未绑定请求编号")
+        return pr
     prs = gh.list_open_prs(head=head_branch)
     if not prs and head_sha and SHA_RE.fullmatch(head_sha):
         return Decision(BLOCK_KIND, f"分支 {head_branch} 没有开放 PR，跳过该事件", head_sha=head_sha)
@@ -928,7 +987,11 @@ def main(argv=None, runner=None):
     for decision in decisions:
         report_decision(decision)
     append_step_summary(decisions)
-    return 1 if any(decision.kind == ERROR_KIND for decision in decisions) else 0
+    return 1 if any(
+        decision.kind == ERROR_KIND
+        or (decision.kind == BLOCK_KIND and decision.automation and not args.dry_run)
+        for decision in decisions
+    ) else 0
 
 
 if __name__ == "__main__":

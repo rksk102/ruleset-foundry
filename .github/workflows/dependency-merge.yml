@@ -148,7 +148,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     needs: [prepare, merge]
-    if: always() && (needs.prepare.result == 'failure' || needs.merge.result == 'failure')
+    if: >-
+      always() &&
+      (github.event_name == 'workflow_run' || inputs.dry_run == false) &&
+      (needs.prepare.result == 'failure' || needs.merge.result == 'failure')
     permissions:
       issues: write
     steps:

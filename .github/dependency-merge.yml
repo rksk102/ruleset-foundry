@@ -3,7 +3,7 @@ base_branch: main
 allowed_authors:
   - app/dependabot
   - dependabot[bot]
-automation_actor: app/ruleset-deps-merger[bot]
+automation_author_id: 353460148
 automation_prs:
   - head_branch: automation/release-state
     group: release-state
