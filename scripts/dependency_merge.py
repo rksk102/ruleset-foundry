@@ -2,7 +2,7 @@
 """按白名单策略和当前精确 HEAD 合并受控 PR。
 
 所有受控检查必须绑定精确 HEAD、同一可信 CI run 和当前 attempt。
-只执行一次评估；写入前重新读取 PR，过期事件只读退出。
+检查状态矛盾时有限复读；写入前重新读取 PR，过期事件只读退出。
 不创建或撤销原生 auto-merge 授权；本 App 的残留旧授权显式失败，交由上线时一次性人工核验处理。
 
 退出码：0 = 合并、已合并、等待或策略拒绝；1 = 配置、API、合并或残留旧授权错误。
@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -89,6 +90,10 @@ class GhError(RuntimeError):
 
 class StalePrSnapshotError(GhError):
     """身份复核发现当前 HEAD 已不同于首次评估快照。"""
+
+
+class InconsistentCheckState(GhError):
+    pass
 
 
 class MergeConfigError(ValueError):
@@ -307,7 +312,7 @@ class Gh:
             raise GhError(f"PR #{number} 身份响应缺少有效的作者 ID 或类型")
         return author_id, author_type
 
-    def list_open_prs(self, head=None):
+    def list_open_prs(self, head=None, *, fields=PR_VIEW_FIELDS):
         cmd = [
             "pr",
             "list",
@@ -316,7 +321,7 @@ class Gh:
             "--state",
             "open",
             "--json",
-            ",".join(PR_VIEW_FIELDS),
+            ",".join(fields),
             "--limit",
             str(LIST_LIMIT),
         ]
@@ -631,6 +636,12 @@ def _trusted_ci_run(gh, rollup, config, pr):
     states = rollup_states((entry for _, entry in entries), config)
     if reasons:
         return None, sorted(reasons)[0]
+    for job_id, entry in entries:
+        if _entry_state(entry) == "pending" and str(entry.get("conclusion")).lower() == "success":
+            raise InconsistentCheckState(
+                f"CI run {run_id} attempt {attempt} job {job_id}（{_entry_name(entry)}）"
+                f"状态为 {entry.get('status')!r} 但结论为 success"
+            )
     if evaluate_checks(states, config)[0] != PASS_KIND:
         detail = evaluate_checks(states, config)[1]
         return None, f"最新可信 CI run 的必需检查未全部通过: {detail}"
@@ -646,9 +657,14 @@ def _trusted_ci_run(gh, rollup, config, pr):
             or job["run_attempt"] != attempt
             or job.get("head_sha") != head_sha
             or (job["id"], name) not in check_jobs
-            or job.get("status") != "completed"
-            or job.get("conclusion") != "success"
         ):
+            return None, f"{name} 未在当前 CI attempt 中完成并通过来源核验"
+        if job.get("status") != "completed" and job.get("conclusion") == "success":
+            raise InconsistentCheckState(
+                f"CI run {run_id} attempt {attempt} job {job['id']}（{name}）"
+                f"状态为 {job.get('status')!r} 但结论为 success"
+            )
+        if job.get("status") != "completed" or job.get("conclusion") != "success":
             return None, f"{name} 未在当前 CI attempt 中完成并通过来源核验"
         required_jobs.add(name)
     if required_jobs != set(config.required_checks):
@@ -807,8 +823,16 @@ def merge_current_pr(gh, decision):
 
 
 def _load_verified_checks(gh, config, pr):
-    rollup = gh.trusted_check_runs(pr["headRefOid"])
-    run_id, source_reason = _trusted_ci_run(gh, rollup, config, pr)
+    for delay in (2, 4, None):
+        rollup = gh.trusted_check_runs(pr["headRefOid"])
+        try:
+            run_id, source_reason = _trusted_ci_run(gh, rollup, config, pr)
+            break
+        except InconsistentCheckState as exc:
+            if delay is None:
+                raise
+            warning(f"{exc}，{delay} 秒后复核")
+            time.sleep(delay)
     if run_id is not None:
         rollup = [
             entry for entry in rollup
@@ -889,6 +913,35 @@ def run_single(gh, config, pr_number=None, head_branch=None, head_sha=None, dry_
     return process_pr(gh, config, pr, expected_sha=head_sha, dry_run=dry_run)
 
 
+def reconciliation_targets(gh, config):
+    prs = gh.list_open_prs(fields=(
+        "number", "isDraft", "baseRefName", "author", "headRepository", "headRepositoryOwner",
+        "headRefName", "headRefOid",
+    ))
+    if len(prs) >= LIST_LIMIT:
+        raise GhError("定时复核的开放 PR 列表达到上限")
+    targets = []
+    internal_branches = {policy.head_branch for policy in config.automation_prs}
+    for pr in prs:
+        if pr.get("isDraft") or pr.get("baseRefName") != config.base_branch:
+            continue
+        if not _same_repository(pr, config.repository)[0]:
+            continue
+        branch = pr.get("headRefName")
+        author_data = pr.get("author")
+        author = author_data.get("login") if isinstance(author_data, dict) else None
+        if branch in internal_branches:
+            if author not in BOT_ACTORS:
+                continue
+        elif author not in config.allowed_authors or not allowed_group(branch, config.allowed_groups)[0]:
+            continue
+        number, head = pr.get("number"), pr.get("headRefOid")
+        if type(number) is not int or number <= 0 or not isinstance(head, str) or not SHA_RE.fullmatch(head):
+            raise GhError("定时复核候选缺少有效的 PR 编号或 HEAD")
+        targets.append({"number": number, "head": head})
+    return targets
+
+
 def report_decision(decision):
     label = DECISION_LABELS.get(decision.kind, decision.kind)
     number = f"#{decision.pr_number}" if decision.pr_number is not None else "#?"
@@ -945,6 +998,7 @@ def _parse_args(argv=None):
     targets = parser.add_mutually_exclusive_group(required=True)
     targets.add_argument("--pr-number", type=int, help="只评估指定 PR 编号")
     targets.add_argument("--head-branch", help="按 head 分支唯一查找开放 PR")
+    targets.add_argument("--list-targets", action="store_true", help="只读列出定时复核的 PR 和 HEAD")
     parser.add_argument("--head-sha", help="期望的 head SHA；workflow_run 调用方必须提供")
     parser.add_argument(
         "--dry-run",
@@ -972,6 +1026,9 @@ def main(argv=None, runner=None):
 
     gh = Gh(config.repository, runner=runner)
     try:
+        if args.list_targets:
+            print(json.dumps(reconciliation_targets(gh, config), separators=(",", ":")))
+            return 0
         decisions = [
             run_single(
                 gh,

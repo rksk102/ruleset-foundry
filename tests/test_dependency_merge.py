@@ -878,7 +878,7 @@ def test_invalid_attempt_is_error_without_merge():
         {"run_attempt": 1},
         {"id": 9999},
         {"head_sha": OTHER_SHA},
-        {"status": "in_progress"},
+        {"status": "in_progress", "conclusion": None},
         {"conclusion": "failure"},
         {"name": "unrelated"},
     ],
@@ -981,6 +981,60 @@ def test_analysis_failure_in_trusted_ci_run_blocks_registration():
 
     with pytest.raises(dm.GhError, match=r"Analyze \(python\) failure"):
         run_pr(pr)
+
+
+def test_transient_inconsistent_check_is_reloaded_before_merging(monkeypatch):
+    pr = make_pr()
+    fake = FakeGh([pr])
+    complete = fake.prs[pr["number"]]["statusCheckRollup"][4]
+    complete["status"] = "IN_PROGRESS"
+    calls = []
+
+    def runner(cmd):
+        result = fake(cmd)
+        if cmd[0] == "api" and cmd[1].endswith("/check-runs"):
+            calls.append(cmd)
+            complete["status"] = "COMPLETED"
+        return result
+
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    decision = dm.run_single(dm.Gh(REPO, runner=runner), CONFIG, pr_number=pr["number"], head_sha=SHA)
+
+    assert len(calls) == 2
+    assert decision.merged
+
+
+def test_persistent_inconsistent_job_remains_unmerged_after_bounded_recheck(monkeypatch):
+    pr = make_pr()
+    jobs = workflow_jobs(pr, 140)
+    jobs[4]["status"] = "in_progress"
+    fake = FakeGh([pr], job_pages={1: [{"total_count": len(jobs), "jobs": jobs}]})
+    sleeps = []
+    monkeypatch.setattr(dm.time, "sleep", sleeps.append)
+
+    with pytest.raises(dm.InconsistentCheckState, match=r"CI run 140 attempt 1 job 5004.*工作流静态检查"):
+        dm.run_single(dm.Gh(REPO, runner=fake), CONFIG, pr_number=pr["number"], head_sha=SHA)
+
+    assert sleeps == [2, 4]
+    assert fake.prs[pr["number"]]["state"] == "OPEN"
+    assert not any(cmd[1].endswith("/merge") for cmd in fake.calls)
+
+
+def test_scheduled_candidates_exclude_retired_state_prs_drafts_and_forks(capsys):
+    prs = [
+        make_pr(40),
+        make_pr(41, headRefName="automation/mihomo-kernel", author=AUTOMATION_AUTHOR),
+        make_pr(42, headRefName="automation/release-state", author=AUTOMATION_AUTHOR),
+        make_pr(43, isDraft=True),
+        make_pr(44, headRepositoryOwner={"login": "fork-owner"}),
+        make_pr(45, author={"login": "human"}),
+    ]
+    fake = FakeGh(prs)
+
+    assert dm.main(["--list-targets"], runner=fake) == 0
+
+    assert json.loads(capsys.readouterr().out) == [{"number": 40, "head": SHA}, {"number": 41, "head": SHA}]
+    assert len(fake.calls) == 1 and fake.calls[0][:2] == ["pr", "list"]
 
 
 def test_status_context_cannot_replace_required_ci_check():
