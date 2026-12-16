@@ -1076,8 +1076,8 @@ def _complete_unchanged_round(checkout, built, reconciled, bin_dir):
     step = _step(job, "推进已确认发布代次")
     assert step["env"]["PUBLISH_EXPECTED_ARTIFACTS_OID"] == "${{ steps.publish-guard.outputs.oid }}"
     assert "steps.product-state.outputs.changed == 'false'" in step["if"]
-    assert "steps.release.outcome == 'success' || inputs.skip_release == true" in step["if"]
-    assert job["steps"].index(step) > job["steps"].index(_step(job, "发布 Release"))
+    assert "inputs.skip_release == true" in step["if"]
+    assert job["steps"].index(step) < job["steps"].index(_step(job, "发布 Release"))
     return subprocess.run(
         ["bash", "-c", step["run"]],
         cwd=checkout,
@@ -1232,6 +1232,61 @@ def test_publish_runs_serialize_latest_writes_across_publish_workflows():
             "cancel-in-progress": False,
         }
         assert all("concurrency" not in job for job in workflow["jobs"].values())
+
+
+def test_release_repair_stamps_generation_before_writing_latest(work_dir):
+    job = load_workflow("pipeline.yml")["jobs"]["publish"]
+    state = _step(job, "检查产物变化")
+    assert "force_release=true" in state["run"]
+    release = _step(job, "发布 Release")
+    assert release["env"]["FORCE_RELEASE"] == "${{ steps.product-state.outputs.force_release }}"
+    stamp = _step(job, "推进已确认发布代次")
+    assert job["steps"].index(stamp) < job["steps"].index(release)
+    assert "steps.product-state.outputs.changed == 'false'" in stamp["if"]
+    assert "steps.release.outcome" not in stamp["if"]
+    assert "inputs.skip_release == true" in stamp["if"]
+    assert stamp["env"]["PUBLISH_EXPECTED_ARTIFACTS_OID"] == "${{ steps.publish-guard.outputs.oid }}"
+
+
+def test_release_repair_sets_force_release_when_latest_lags(work_dir):
+    job = load_workflow("pipeline.yml")["jobs"]["publish"]
+    step = _step(job, "检查产物变化")
+    body = step["run"].split('echo "current_hash=$CURRENT" >> "$GITHUB_OUTPUT"', 1)[1]
+    body = body.split('if [ "$DETECT" = "true" ] && [ -n "$BASE_ARTIFACTS_OID" ]', 1)[0]
+    body = body.rstrip()
+    bin_dir = work_dir / "bin"
+    bin_dir.mkdir()
+    python_shim = bin_dir / "python"
+    python_shim.write_text(
+        '#!/bin/sh\n'
+        'case "$*" in\n'
+        '  *--needs-publish*) printf "true\\n" ;;\n'
+        '  *) printf "true\\n" ;;\n'
+        'esac\n',
+        encoding="utf-8",
+    )
+    python_shim.chmod(0o755)
+    git_shim = bin_dir / "git"
+    git_shim.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    git_shim.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", body],
+        cwd=work_dir,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "GITHUB_OUTPUT": str(work_dir / "output"),
+            "SKIP_RELEASE": "false", "BASE_ARTIFACTS_OID": "",
+            "ARTIFACTS_BRANCH": "artifacts",
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    outputs = dict(
+        line.split("=", 1) for line in (work_dir / "output").read_text(encoding="utf-8").splitlines()
+    )
+    assert outputs == {"changed": "true", "force_release": "true"}
 
 
 def test_publish_artifacts_writes_readme_and_rules_to_the_same_local_git_ref(generation_checkout, work_dir):

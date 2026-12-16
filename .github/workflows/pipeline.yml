@@ -245,7 +245,12 @@ jobs:
           echo "current_hash=$CURRENT" >> "$GITHUB_OUTPUT"
           DETECT=$(python -c "from config_loader import get; print('true' if get('behavior', 'release_change_detection', default=True) else 'false')")
           if [ "$SKIP_RELEASE" != "true" ]; then
-            python scripts/release_handler.py --needs-publish
+            NEEDS=$(python scripts/release_handler.py --needs-publish | tail -n 1)
+            if [ "$DETECT" = "true" ] && [ "$NEEDS" = "true" ]; then
+              # latest 落后时即使分支内容一致，也要先推进代次再补发 Release。
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+              echo "force_release=true" >> "$GITHUB_OUTPUT"
+            fi
           fi
           if [ "$DETECT" = "true" ] && [ -n "$BASE_ARTIFACTS_OID" ]; then
             if ! git fetch --no-tags --depth=1 origin "${ARTIFACTS_BRANCH}"; then
@@ -339,19 +344,20 @@ jobs:
             echo "oid=$PUBLISHED" >> "$GITHUB_OUTPUT"
           )
           git worktree remove --force "$WT"
+      - name: 推进已确认发布代次
+        if: ${{ inputs.skip_release == true && steps.product-state.outputs.changed == 'false' }}
+        env:
+          PUBLISH_EXPECTED_ARTIFACTS_OID: ${{ steps.publish-guard.outputs.oid }}
+        run: python scripts/publish_guard.py --record-unchanged
       - name: 发布 Release
         id: release
         if: ${{ inputs.skip_release != true }}
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONPATH: ${{ github.workspace }}/scripts
+          FORCE_RELEASE: ${{ steps.product-state.outputs.force_release }}
           PUBLISH_EXPECTED_ARTIFACTS_OID: ${{ steps.publish-products.outputs.oid || steps.publish-guard.outputs.oid }}
         run: python scripts/release_handler.py
-      - name: 推进已确认发布代次
-        if: ${{ (steps.release.outcome == 'success' || inputs.skip_release == true) && steps.product-state.outputs.changed == 'false' }}
-        env:
-          PUBLISH_EXPECTED_ARTIFACTS_OID: ${{ steps.publish-guard.outputs.oid }}
-        run: python scripts/publish_guard.py --record-unchanged
       - name: 上传运行日志
         if: always() && steps.product-paths.outcome == 'success' && steps.product-paths.outputs.logs != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

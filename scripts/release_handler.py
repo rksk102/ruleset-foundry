@@ -1646,7 +1646,11 @@ def process_release(tag, digest, plan, tag_date, tag_time, *, planning_products=
     endpoint = f"repos/{{owner}}/{{repo}}/releases/{release_id}"
     if run_gh(["api", endpoint, "--method", "PATCH", "-f", "make_latest=true"]) is None:
         raise ReleaseError("无法将已公开 Release 标记为 latest")
-    if latest_rules_release_tag() != tag:
+    try:
+        confirmed_tag = latest_rules_release_tag()
+    except ReleaseError as exc:
+        raise ReleaseError(f"无法回读确认当前 Release 已成为 latest: {exc}") from exc
+    if confirmed_tag != tag:
         raise ReleaseError("无法回读确认当前 Release 已成为 latest")
 
 

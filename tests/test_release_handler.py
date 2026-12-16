@@ -1748,6 +1748,31 @@ class TestMainOrchestration:
         assert api.latest == old_latest
         assert RELEASE_PAGES_CMD not in api.calls
 
+    def test_force_release_still_requires_latest_readback_confirmation(
+        self, release_planning_api, monkeypatch, caplog,
+    ):
+        api = release_planning_api
+        api.publish_existing()
+        api.latest = None
+        monkeypatch.setenv("FORCE_RELEASE", "true")
+
+        def platform(cmd):
+            if "make_latest=true" in cmd:
+                api.calls.append(cmd)
+                return "{}"
+            if cmd[:2] == ["api", "graphql"]:
+                api.calls.append(cmd)
+                return None
+            return api(cmd)
+
+        monkeypatch.setattr(release_handler, "run_gh", platform)
+        with pytest.raises(SystemExit) as exc:
+            release_handler.main()
+
+        assert exc.value.code == 1
+        assert "无法回读确认" in caplog.text
+        assert RELEASE_PAGES_CMD not in api.calls
+
     def test_force_release_reuses_complete_release_without_duplicate(self, release_planning_api, monkeypatch):
         release_planning_api.publish_existing()
         release_planning_api.latest = None
