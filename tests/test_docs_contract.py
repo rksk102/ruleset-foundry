@@ -47,7 +47,12 @@ class TestConsumerContract:
 
     def test_readme_embeds_intro_and_static_sections(self):
         text = README.read_text(encoding="utf-8")
-        assert gen_readme.make_intro() in text
+        intro = gen_readme.make_intro()
+        landing_intro = intro.replace(
+            "见下方产物清单",
+            "见[产物清单](https://github.com/rksk102/ruleset-foundry/tree/artifacts)",
+        )
+        assert landing_intro in text
         assert text.endswith(gen_readme.make_static_sections())
 
 

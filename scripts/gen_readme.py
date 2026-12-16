@@ -7,17 +7,9 @@ import urllib.parse
 from io import StringIO
 from pathlib import Path
 
-import manifest
 from config_loader import QUICKSTART_STRATEGIES, ConfigError, get, select_quickstart_tasks
-from logger import error, gh_error, group_end, group_start, info, success
-from utils import (
-    anchor_cwd_to_repo_root,
-    atomic_write,
-    beijing_now,
-    combined_products_hash,
-    is_safe_component,
-    load_last_hash,
-)
+from logger import error, gh_error, group_end, group_start, success
+from utils import anchor_cwd_to_repo_root, atomic_write, is_safe_component
 
 REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if __name__ == "__main__":
@@ -61,40 +53,6 @@ def format_size(size_bytes):
         p /= 1024
         i += 1
     return f"{p:.2f} {units[i]}"
-
-
-BADGE_LABEL = urllib.parse.quote("产物生成")
-BADGE_TIME_RE = re.compile(rf"{BADGE_LABEL}-(\d{{4}}--\d{{2}}--\d{{2}}%20\d{{2}}%3A\d{{2}})-blue")
-# 兼容旧版 Updated 徽章格式，仅用于从上一版 README 继承时间
-_LEGACY_BADGE_TIME_RE = re.compile(r"Updated-(\d{4}--\d{2}--\d{2}%20\d{2}%3A\d{2})-blue")
-
-
-def get_time_badge(encoded_time=None):
-    if encoded_time is None:
-        encoded_time = urllib.parse.quote(beijing_now().strftime("%Y--%m--%d %H:%M"))
-    return f"https://img.shields.io/badge/{BADGE_LABEL}-{encoded_time}-blue?style={STYLE}&logo=github"
-
-
-def resolve_badge_time():
-    if os.getenv("FORCE_RELEASE", "").lower() in ("1", "true", "yes"):
-        return None
-    if not get("behavior", "release_change_detection", default=True):
-        return None
-    try:
-        current, _c1, _c2 = combined_products_hash(
-            DIR_RULES, DIR_MRS, format_tag=manifest.MANIFEST_MAGIC
-        )
-        if current != load_last_hash():
-            return None
-    except Exception:
-        return None
-    try:
-        with open(README_FILE, encoding="utf-8") as f:
-            text = f.read()
-    except OSError:
-        return None
-    m = BADGE_TIME_RE.search(text) or _LEGACY_BADGE_TIME_RE.search(text)
-    return m.group(1) if m else None
 
 
 def scan_files(target_dir, suffix):
@@ -168,7 +126,7 @@ def make_section(f, title, desc, files, root_dir):
     return count, total_size
 
 
-def make_page_header(badge_time=None):
+def make_page_header():
     _refresh_env()
     repo_short = REPO_NAME.split("/")[-1]
     return f"""<div align="center">
@@ -182,9 +140,6 @@ def make_page_header(badge_time=None):
 <p>
   <a href="https://github.com/{REPO_NAME}/actions">
     <img src="https://img.shields.io/github/actions/workflow/status/{REPO_NAME}/pipeline.yml?style={STYLE}&label=Build" alt="Build status">
-  </a>
-  <a href="https://github.com/{REPO_NAME}/releases">
-    <img src="{get_time_badge(badge_time)}" alt="产物生成时间">
   </a>
 </p>
 
@@ -254,15 +209,16 @@ def _quickstart_provider_yaml(task, repo_name, branch):
     )
 
 
-def make_intro(repo_name=None, branch=None):
+def make_intro(repo_name=None, branch=None, *, inventory_url=None):
     repo_name = repo_name or os.getenv("GITHUB_REPOSITORY") or DEFAULT_REPO_NAME
     branch = branch or os.getenv("ARTIFACTS_BRANCH") or DEFAULT_ARTIFACTS_BRANCH
+    inventory_ref = f"[产物清单]({inventory_url})" if inventory_url else "下方产物清单"
     providers = "".join(
         _quickstart_provider_yaml(task, repo_name, branch) for task in quickstart_merge_tasks()
     )
     return f"""## 快速开始
 
-推荐使用 `.mrs` 二进制规则集（加载快、内存占用低）；`.txt` 文本规则集同样提供，见下方产物清单。
+推荐使用 `.mrs` 二进制规则集（加载快、内存占用低）；`.txt` 文本规则集同样提供，见{inventory_ref}。
 把以下内容并入 mihomo 配置即可使用（规则书写顺序即匹配优先级 `block > direct > policy`）：
 
 <details>
@@ -312,7 +268,7 @@ def make_inventory(files_std, files_mrs):
     return buf.getvalue()
 
 
-def make_static_sections(repo_name=None, branch=None):
+def make_static_sections(repo_name=None, branch=None, *, security_url="SECURITY.md"):
     repo_name = repo_name or os.getenv("GITHUB_REPOSITORY") or DEFAULT_REPO_NAME
     branch = branch or os.getenv("ARTIFACTS_BRANCH") or DEFAULT_ARTIFACTS_BRANCH
     keep_days = get("behavior", "release_keep_days", default=3)
@@ -346,7 +302,7 @@ Releases 仅适合**短期固定**：默认只保留最近 {keep_days} 天，过
 ## 安全与许可
 
 脚本与工作流以 MIT 许可发布；规则内容来自上游项目，使用前请自行确认其许可与准确性。
-漏洞请通过 [SECURITY.md](SECURITY.md) 的私密入口报告。
+漏洞请通过 [SECURITY.md]({security_url}) 的私密入口报告。
 
 ---
 
@@ -356,6 +312,7 @@ Releases 仅适合**短期固定**：默认只保留最近 {keep_days} 天，过
 
 def _parse_args(argv=None):
     parser = argparse.ArgumentParser(description="生成 README.md")
+    parser.add_argument("--inventory", action="store_true", help="生成 artifacts 分支的产物清单")
     parser.add_argument(
         "--allow-placeholder",
         action="store_true",
@@ -382,11 +339,6 @@ def _preflight(args):
     if not is_safe_component(branch):
         error(f"ARTIFACTS_BRANCH 不是安全的分支名: {branch!r}")
         sys.exit(1)
-    if not args.allow_empty:
-        for target, suffix in ((DIR_RULES, ".txt"), (DIR_MRS, ".mrs")):
-            if not scan_files(target, suffix):
-                error(f"产物目录缺失或为空: {target}，拒绝生成空表（本地预览请加 --allow-empty）")
-                sys.exit(1)
 
 
 def main(argv=None):
@@ -394,25 +346,41 @@ def main(argv=None):
     _refresh_env()
     group_start("生成 README")
     _preflight(args)
-    files_std = scan_files(DIR_RULES, ".txt")
-    files_mrs = scan_files(DIR_MRS, ".mrs")
-    info(f"  标准规则文件: {len(files_std)}")
-    info(f"  MRS 规则文件: {len(files_mrs)}")
-    badge_time = resolve_badge_time()
 
     try:
+        if args.inventory:
+            files_std = scan_files(DIR_RULES, ".txt")
+            files_mrs = scan_files(DIR_MRS, ".mrs")
+            if not args.allow_empty:
+                for files, directory in ((files_std, DIR_RULES), (files_mrs, DIR_MRS)):
+                    if not files:
+                        raise ConfigError(f"产物目录缺失或为空: {directory}，拒绝生成空表")
+            validate_quickstart_products(files_mrs)
+
         buf = StringIO()
-        buf.write(make_page_header(badge_time))
-        buf.write(make_intro())
-        buf.write(make_inventory(files_std, files_mrs))
-        buf.write(make_static_sections())
-        validate_quickstart_products(files_mrs)
-        atomic_write(README_FILE, buf.getvalue())
+        buf.write(make_page_header())
+        if args.inventory:
+            buf.write(make_intro())
+            buf.write(f"查看 [产物分支更新记录](https://github.com/{REPO_NAME}/commits/{ARTIFACTS_BRANCH})。\n\n")
+            buf.write(make_inventory(files_std, files_mrs))
+            buf.write(make_static_sections(security_url=f"https://github.com/{REPO_NAME}/blob/HEAD/SECURITY.md"))
+            output = Path(os.getenv("RUNNER_TEMP") or Path(REPO_ROOT, "work_dir"), "artifacts-readme.md")
+            output.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            inventory = f"https://github.com/{REPO_NAME}/tree/{ARTIFACTS_BRANCH}"
+            latest = f"https://github.com/{REPO_NAME}/releases/latest"
+            buf.write(make_intro(inventory_url=inventory))
+            buf.write(f"下载最新整包请前往 [最新 Release]({latest})。\n")
+            buf.write(make_static_sections())
+            output = Path(README_FILE)
+        atomic_write(str(output), buf.getvalue())
     except Exception as e:
         error(f"README 生成失败: {e}")
         sys.exit(1)
 
     group_end()
+    if not args.inventory:
+        return
     count_std, size_std = collect_stats(files_std)
     count_mrs, size_mrs = collect_stats(files_mrs)
     success(f"README.md 已更新 (标准: {count_std}, MRS: {count_mrs})")

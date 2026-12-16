@@ -141,7 +141,7 @@ def ensure_current(*, required=False):
     _fetch_commit(current_sha)
     if _git(
         "diff", "--quiet", build_sha, current_sha, "--", ".",
-        ":(exclude,top)README.md", ":(exclude,top)state/release.sha256", allowed=(0, 1),
+        ":(exclude,top)README.md", allowed=(0, 1),
     ).returncode:
         raise PublishGuardError("默认分支的构建输入已变化，请从当前输入重新构建")
     if artifacts_oid:

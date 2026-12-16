@@ -13,7 +13,6 @@ on:  # zizmor: ignore[dangerous-triggers] 仅执行 main 代码并通过 App API
       - 'dependabot/**/github-actions-[0-9a-f]+'
       - 'dependabot/**/github-actions-major'
       - 'dependabot/**/github-actions-major-[0-9a-f]+'
-      - 'automation/release-state'
       - 'automation/mihomo-kernel'
   workflow_dispatch:
     inputs:

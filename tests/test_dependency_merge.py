@@ -878,7 +878,7 @@ def test_invalid_attempt_is_error_without_merge():
         {"run_attempt": 1},
         {"id": 9999},
         {"head_sha": OTHER_SHA},
-        {"status": "in_progress"},
+        {"status": "in_progress", "conclusion": None},
         {"conclusion": "failure"},
         {"name": "unrelated"},
     ],
@@ -981,6 +981,34 @@ def test_analysis_failure_in_trusted_ci_run_blocks_registration():
 
     with pytest.raises(dm.GhError, match=r"Analyze \(python\) failure"):
         run_pr(pr)
+
+
+@pytest.mark.parametrize("surface", ["checks", "jobs"])
+def test_conflicting_check_status_waits_for_a_new_evaluation(surface, monkeypatch, capsys):
+    pr = make_pr()
+    name = "工作流静态检查"
+    jobs = workflow_jobs(pr, 140)
+    fake = FakeGh([pr], job_pages={1: [{"total_count": len(jobs), "jobs": jobs}]})
+    if surface == "checks":
+        record = next(check for check in fake.prs[40]["statusCheckRollup"] if check["name"] == name)
+        record["status"] = "IN_PROGRESS"
+        completed = "COMPLETED"
+    else:
+        record = next(job for job in jobs if job["name"] == name)
+        record["status"] = "in_progress"
+        completed = "completed"
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    args = ["--pr-number", "40", "--head-sha", SHA]
+
+    assert dm.main(args, runner=fake) == 1
+    assert "CI run 140 attempt 1 job 5004" in capsys.readouterr().out
+    assert sum(cmd[1].endswith("/check-runs") for cmd in fake.calls) == 1
+    assert fake.prs[40]["state"] == "OPEN"
+    assert not any(cmd[1].endswith("/merge") for cmd in fake.calls)
+
+    record["status"] = completed
+    assert dm.main(args, runner=fake) == 0
+    assert fake.prs[40]["state"] == "MERGED"
 
 
 def test_status_context_cannot_replace_required_ci_check():

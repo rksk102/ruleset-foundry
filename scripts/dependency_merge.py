@@ -631,6 +631,12 @@ def _trusted_ci_run(gh, rollup, config, pr):
     states = rollup_states((entry for _, entry in entries), config)
     if reasons:
         return None, sorted(reasons)[0]
+    for job_id, entry in entries:
+        if str(entry.get("status")).lower() != "completed" and str(entry.get("conclusion")).lower() == "success":
+            raise GhError(
+                f"CI run {run_id} attempt {attempt} job {job_id}（{_entry_name(entry)}）"
+                f"状态为 {entry.get('status')!r} 但结论为 success"
+            )
     if evaluate_checks(states, config)[0] != PASS_KIND:
         detail = evaluate_checks(states, config)[1]
         return None, f"最新可信 CI run 的必需检查未全部通过: {detail}"
@@ -646,9 +652,14 @@ def _trusted_ci_run(gh, rollup, config, pr):
             or job["run_attempt"] != attempt
             or job.get("head_sha") != head_sha
             or (job["id"], name) not in check_jobs
-            or job.get("status") != "completed"
-            or job.get("conclusion") != "success"
         ):
+            return None, f"{name} 未在当前 CI attempt 中完成并通过来源核验"
+        if job.get("status") != "completed" and job.get("conclusion") == "success":
+            raise GhError(
+                f"CI run {run_id} attempt {attempt} job {job['id']}（{name}）"
+                f"状态为 {job.get('status')!r} 但结论为 success"
+            )
+        if job.get("status") != "completed" or job.get("conclusion") != "success":
             return None, f"{name} 未在当前 CI attempt 中完成并通过来源核验"
         required_jobs.add(name)
     if required_jobs != set(config.required_checks):
