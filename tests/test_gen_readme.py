@@ -393,6 +393,8 @@ class TestMain:
 
         out = (tmp_path / "README.md").read_text(encoding="utf-8")
         assert "https://github.com/owner/repo/tree/artifacts" in out
+        assert "见[产物清单](https://github.com/owner/repo/tree/artifacts)" in out
+        assert "见下方产物清单" not in out
         assert "@artifacts/merged-rules-mrs/" in out
         assert "## 产物清单" not in out
 

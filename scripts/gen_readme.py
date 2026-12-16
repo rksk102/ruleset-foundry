@@ -209,15 +209,16 @@ def _quickstart_provider_yaml(task, repo_name, branch):
     )
 
 
-def make_intro(repo_name=None, branch=None):
+def make_intro(repo_name=None, branch=None, *, inventory_url=None):
     repo_name = repo_name or os.getenv("GITHUB_REPOSITORY") or DEFAULT_REPO_NAME
     branch = branch or os.getenv("ARTIFACTS_BRANCH") or DEFAULT_ARTIFACTS_BRANCH
+    inventory_ref = f"[产物清单]({inventory_url})" if inventory_url else "下方产物清单"
     providers = "".join(
         _quickstart_provider_yaml(task, repo_name, branch) for task in quickstart_merge_tasks()
     )
     return f"""## 快速开始
 
-推荐使用 `.mrs` 二进制规则集（加载快、内存占用低）；`.txt` 文本规则集同样提供，见下方产物清单。
+推荐使用 `.mrs` 二进制规则集（加载快、内存占用低）；`.txt` 文本规则集同样提供，见{inventory_ref}。
 把以下内容并入 mihomo 配置即可使用（规则书写顺序即匹配优先级 `block > direct > policy`）：
 
 <details>
@@ -358,8 +359,8 @@ def main(argv=None):
 
         buf = StringIO()
         buf.write(make_page_header())
-        buf.write(make_intro())
         if args.inventory:
+            buf.write(make_intro())
             buf.write(f"查看 [产物分支更新记录](https://github.com/{REPO_NAME}/commits/{ARTIFACTS_BRANCH})。\n\n")
             buf.write(make_inventory(files_std, files_mrs))
             buf.write(make_static_sections(security_url=f"https://github.com/{REPO_NAME}/blob/HEAD/SECURITY.md"))
@@ -368,7 +369,8 @@ def main(argv=None):
         else:
             inventory = f"https://github.com/{REPO_NAME}/tree/{ARTIFACTS_BRANCH}"
             latest = f"https://github.com/{REPO_NAME}/releases/latest"
-            buf.write(f"查看 [最新产物清单]({inventory})，或下载 [最新 Release]({latest})。\n")
+            buf.write(make_intro(inventory_url=inventory))
+            buf.write(f"下载最新整包请前往 [最新 Release]({latest})。\n")
             buf.write(make_static_sections())
             output = Path(README_FILE)
         atomic_write(str(output), buf.getvalue())

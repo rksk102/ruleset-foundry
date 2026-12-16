@@ -16,7 +16,7 @@
 
 ## 快速开始
 
-推荐使用 `.mrs` 二进制规则集（加载快、内存占用低）；`.txt` 文本规则集同样提供，见下方产物清单。
+推荐使用 `.mrs` 二进制规则集（加载快、内存占用低）；`.txt` 文本规则集同样提供，见[产物清单](https://github.com/rksk102/ruleset-foundry/tree/artifacts)。
 把以下内容并入 mihomo 配置即可使用（规则书写顺序即匹配优先级 `block > direct > policy`）：
 
 <details>
@@ -59,7 +59,7 @@ rules:
 > `cdn.jsdelivr.net/gh/rksk102/ruleset-foundry@artifacts` 换成
 > `raw.githubusercontent.com/rksk102/ruleset-foundry/artifacts`（约 5 分钟缓存）。
 
-查看 [最新产物清单](https://github.com/rksk102/ruleset-foundry/tree/artifacts)，或下载 [最新 Release](https://github.com/rksk102/ruleset-foundry/releases/latest)。
+下载最新整包请前往 [最新 Release](https://github.com/rksk102/ruleset-foundry/releases/latest)。
 
 <details>
 <summary><b>规则语义：domain 写法对照</b>（点击展开）</summary>
