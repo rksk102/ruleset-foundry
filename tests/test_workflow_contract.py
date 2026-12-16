@@ -392,26 +392,24 @@ def test_dependency_merge_serializes_writes_per_resolved_pr():
     workflow = load_workflow("dependency-merge.yml")
     assert "concurrency" not in workflow
     assert workflow["jobs"]["merge"]["concurrency"] == {
-        "group": "dependency-merge-${{ matrix.target.number }}",
+        "group": "dependency-merge-${{ needs.prepare.outputs.pr_number }}",
         "cancel-in-progress": False,
     }
     assert workflow["jobs"]["merge"]["needs"] == "prepare"
     assert workflow["jobs"]["notify-on-failure"]["needs"] == ["prepare", "merge"]
     prepare = workflow["jobs"]["prepare"]
-    assert prepare["permissions"] == {"pull-requests": "read", "contents": "read"}
-    assert prepare["outputs"]["targets"] == (
-        "${{ steps.target.outputs.targets || steps.reconciliation.outputs.targets }}"
-    )
-    script = _step(prepare, "绑定 PR 编号")["run"]
+    assert prepare["permissions"] == {"pull-requests": "read"}
+    assert prepare["outputs"]["pr_number"] == "${{ steps.target.outputs.pr_number }}"
+    script = prepare["steps"][0]["run"]
     assert "--head \"$HEAD_BRANCH\"" in script
     assert ".headRefOid == env.HEAD_SHA" in script
-    assert workflow["jobs"]["merge"]["steps"][-1]["env"]["PR_NUMBER"] == "${{ matrix.target.number }}"
+    assert workflow["jobs"]["merge"]["steps"][-1]["env"]["PR_NUMBER"] == "${{ needs.prepare.outputs.pr_number }}"
     alert_env = workflow["jobs"]["notify-on-failure"]["steps"][0]["env"]
-    assert alert_env["TARGETS"] == "${{ needs.prepare.outputs.targets }}"
+    assert alert_env["PR_NUMBER"] == "${{ needs.prepare.outputs.pr_number }}"
 
 
 def test_dependency_merge_target_resolution_fails_closed(work_dir):
-    step = _step(load_workflow("dependency-merge.yml")["jobs"]["prepare"], "绑定 PR 编号")
+    step = load_workflow("dependency-merge.yml")["jobs"]["prepare"]["steps"][0]
     gh = work_dir / "gh"
     gh.write_text(
         '#!/usr/bin/env bash\n'
@@ -432,8 +430,7 @@ def test_dependency_merge_target_resolution_fails_closed(work_dir):
     }
     result = subprocess.run(["bash", "-c", step["run"]], cwd=work_dir, capture_output=True, text=True, env=env)
     assert result.returncode == 0, result.stderr
-    output = (work_dir / "output").read_text().strip().removeprefix("targets=")
-    assert json.loads(output) == [{"number": 40, "head": "a" * 40}]
+    assert (work_dir / "output").read_text().strip() == "pr_number=40"
 
     env["HEAD_SHA"] = "b" * 40
     gh.write_text(
@@ -496,12 +493,14 @@ def test_dependency_merge_has_single_writer_and_main_only_execution():
     assert not (REPO / ".github" / "workflows" / "dependabot-auto-merge.yml").exists()
     workflow = load_workflow("dependency-merge.yml")
     events = workflow[True]
-    assert set(events) == {"workflow_run", "workflow_dispatch", "schedule"}
+    assert set(events) == {"workflow_run", "workflow_dispatch"}
+    assert "schedule" not in events
+    assert "schedule" not in workflow["jobs"]["merge"]
     assert events["workflow_run"]["workflows"] == ["CI"]
     assert events["workflow_dispatch"]["inputs"]["dry_run"]["default"] is True
     assert "concurrency" not in workflow
     merge_group = workflow["jobs"]["merge"]["concurrency"]["group"]
-    assert merge_group == "dependency-merge-${{ matrix.target.number }}"
+    assert merge_group == "dependency-merge-${{ needs.prepare.outputs.pr_number }}"
 
     checkout = workflow["jobs"]["merge"]["steps"][0]
     assert checkout["with"] == {"ref": "main", "persist-credentials": False}
@@ -526,7 +525,7 @@ def test_dependency_merge_only_subscribes_to_allowed_dependabot_groups_and_autom
     assert "github.event.workflow_run.actor.login == 'ruleset-deps-merger[bot]'" in prepare_if
     merge_if = workflow["jobs"]["merge"]["if"]
     assert "success()" in merge_if
-    assert "needs.prepare.outputs.targets" in merge_if
+    assert "needs.prepare.outputs.pr_number" in merge_if
     assert workflow["name"] == "ruleset-deps-merger"
     assert next(
         step for step in workflow["jobs"]["merge"]["steps"] if step.get("id") == "app-token"
@@ -617,16 +616,15 @@ def test_dependency_merge_manual_single_pr_has_no_retry(work_dir):
     assert "--wait-budget" not in log
 
 
-def test_dependency_merge_schedule_uses_read_only_discovery_and_the_same_merge_job():
+def test_dependency_merge_workflow_has_no_reconciliation_or_polling():
     workflow = load_workflow("dependency-merge.yml")
-    prepare = workflow["jobs"]["prepare"]
-    discovery = _step(prepare, "查找仍开放的自动化 PR")
-    assert discovery["if"] == "github.event_name == 'schedule'"
-    assert discovery["env"]["GH_TOKEN"] == "${{ github.token }}"
-    assert "--list-targets" in discovery["run"]
-    merge = workflow["jobs"]["merge"]
-    assert merge["strategy"]["matrix"]["target"] == "${{ fromJSON(needs.prepare.outputs.targets) }}"
-    assert merge["steps"][-1]["env"]["HEAD_SHA"] == "${{ matrix.target.head }}"
+    dispatch = workflow[True]["workflow_dispatch"]["inputs"]
+    assert set(dispatch) == {"pr_number", "head_sha", "dry_run"}
+    step = workflow["jobs"]["merge"]["steps"][-1]
+    assert "RECONCILE" not in step["env"]
+    assert "--reconcile" not in step["run"]
+    assert "while " not in step["run"]
+    assert "until " not in step["run"]
 
 
 def test_dependency_merge_failure_notification_reuses_open_alert(work_dir):
@@ -635,7 +633,7 @@ def test_dependency_merge_failure_notification_reuses_open_alert(work_dir):
     assert notify["needs"] == ["prepare", "merge"]
     notify_if = notify["if"].replace("\n", " ")
     assert notify_if == (
-        "always() && (github.event_name != 'workflow_dispatch' || inputs.dry_run == false) && "
+        "always() && (github.event_name == 'workflow_run' || inputs.dry_run == false) && "
         "(needs.prepare.result == 'failure' || needs.merge.result == 'failure')"
     )
     assert notify["permissions"] == {"issues": "write"}
@@ -643,7 +641,7 @@ def test_dependency_merge_failure_notification_reuses_open_alert(work_dir):
         "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}"
     )
     assert workflow["jobs"]["merge"]["steps"][-1]["env"]["HEAD_SHA"] == (
-        "${{ matrix.target.head }}"
+        "${{ github.event.workflow_run.head_sha || inputs.head_sha }}"
     )
     step = notify["steps"][0]
     gh = work_dir / "gh"
@@ -688,7 +686,8 @@ def test_dependency_merge_failure_alert_records_missing_target_without_guessing(
     assert calls[0].startswith("issue list --state open")
     assert calls[1].startswith("issue create --title ")
     body = (work_dir / "gh-body.txt").read_text(encoding="utf-8")
-    assert "候选: 未知 @ 未知" in body
+    assert "PR: 未知" in body
+    assert "HEAD: 未知" in body
 
 
 def test_ci_generated_artifact_gate_derives_paths_from_config():

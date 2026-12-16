@@ -14,8 +14,6 @@ on:  # zizmor: ignore[dangerous-triggers] 仅执行 main 代码并通过 App API
       - 'dependabot/**/github-actions-major'
       - 'dependabot/**/github-actions-major-[0-9a-f]+'
       - 'automation/mihomo-kernel'
-  schedule:
-    - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
       pr_number:
@@ -38,7 +36,7 @@ jobs:
   prepare:
     name: "解析合并目标"
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 2
     if: >-
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.event == 'pull_request' &&
@@ -47,33 +45,12 @@ jobs:
        (github.event.workflow_run.actor.login == 'dependabot[bot]' ||
         github.event.workflow_run.actor.login == 'ruleset-deps-merger[bot]'))
     outputs:
-      targets: ${{ steps.target.outputs.targets || steps.reconciliation.outputs.targets }}
+      pr_number: ${{ steps.target.outputs.pr_number }}
     permissions:
-      contents: read
       pull-requests: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        if: github.event_name == 'schedule'
-        with:
-          ref: main
-          persist-credentials: false
-      - name: 安装定时复核环境
-        if: github.event_name == 'schedule'
-        uses: ./.github/actions/setup-python-env
-        with:
-          runtime-only: 'true'
-      - name: 查找仍开放的自动化 PR
-        id: reconciliation
-        if: github.event_name == 'schedule'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          targets=$(uv run --no-sync python scripts/dependency_merge.py --list-targets)
-          echo "targets=$targets" >> "$GITHUB_OUTPUT"
       - name: 绑定 PR 编号
         id: target
-        if: github.event_name != 'schedule'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -105,22 +82,14 @@ jobs:
             echo "::error::PR 编号无效"
             exit 1
           fi
-          if [ -n "$HEAD_SHA" ] && [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40,64}$ ]]; then
-            echo "::error::HEAD SHA 无效"
-            exit 1
-          fi
-          printf 'targets=[{"number":%s,"head":"%s"}]\n' "$PR_NUMBER" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
 
   merge:
     needs: prepare
-    if: success() && needs.prepare.outputs.targets != '' && needs.prepare.outputs.targets != '[]'
-    strategy:
-      fail-fast: false
-      matrix:
-        target: ${{ fromJSON(needs.prepare.outputs.targets) }}
     concurrency:
-      group: dependency-merge-${{ matrix.target.number }}
+      group: dependency-merge-${{ needs.prepare.outputs.pr_number }}
       cancel-in-progress: false
+    if: success() && needs.prepare.outputs.pr_number != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -149,8 +118,9 @@ jobs:
       - name: 评估并按精确 HEAD 合并符合条件的自动化 PR
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          PR_NUMBER: ${{ matrix.target.number }}
-          HEAD_SHA: ${{ matrix.target.head }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha || inputs.head_sha }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
         run: |
           set -euo pipefail
@@ -179,7 +149,7 @@ jobs:
     needs: [prepare, merge]
     if: >-
       always() &&
-      (github.event_name != 'workflow_dispatch' || inputs.dry_run == false) &&
+      (github.event_name == 'workflow_run' || inputs.dry_run == false) &&
       (needs.prepare.result == 'failure' || needs.merge.result == 'failure')
     permissions:
       issues: write
@@ -188,8 +158,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number || inputs.pr_number }}
-          TARGETS: ${{ needs.prepare.outputs.targets }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha || inputs.head_sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -197,13 +166,8 @@ jobs:
           TITLE="[告警] 自动化 PR 合并失败"
           NUMBER=$(gh issue list --state open --limit 1000 --json number,title \
             --jq "[.[] | select(.title == \"$TITLE\") | .number] | first // empty")
-          if [ -n "${TARGETS:-}" ] && [ "$TARGETS" != '[]' ]; then
-            targets="$TARGETS"
-          else
-            targets="${PR_NUMBER:-未知} @ ${HEAD_SHA:-未知}"
-          fi
-          BODY=$(printf '自动化 PR 评估失败，请检查运行日志。\n\n- 候选: %s\n- Run: %s\n- 时间(UTC): %s\n' \
-            "$targets" "$RUN_URL" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")
+          BODY=$(printf '自动合并登记失败，请检查运行日志。\n\n- PR: %s\n- HEAD: %s\n- Run: %s\n- 时间(UTC): %s\n' \
+            "${PR_NUMBER:-未知}" "${HEAD_SHA:-未知}" "$RUN_URL" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")
           if [ -n "$NUMBER" ]; then
             gh issue comment "$NUMBER" --body "$BODY"
           else
