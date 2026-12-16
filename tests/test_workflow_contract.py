@@ -1215,12 +1215,23 @@ def test_download_ids_must_resolve_to_expected_build(monkeypatch, field):
 
 def test_publish_workflow_has_no_pr_gate_or_pr_write_permissions():
     job = load_workflow("pipeline.yml")["jobs"]["publish"]
+    assert job["needs"] == "build"
     assert job["permissions"] == {"contents": "write", "actions": "read"}
     commands = "\n".join(step.get("run", "") for step in job["steps"])
     assert "automation_pr.py" not in commands
     assert "state/release.sha256" not in commands
     assert "gh pr" not in commands
     assert all(step.get("id") != "app-token" for step in job["steps"])
+
+
+def test_publish_runs_serialize_latest_writes_across_publish_workflows():
+    for name in ("pipeline.yml", "kernel-bump.yml"):
+        workflow = load_workflow(name)
+        assert workflow["concurrency"] == {
+            "group": "default-branch-write",
+            "cancel-in-progress": False,
+        }
+        assert all("concurrency" not in job for job in workflow["jobs"].values())
 
 
 def test_publish_artifacts_writes_readme_and_rules_to_the_same_local_git_ref(generation_checkout, work_dir):

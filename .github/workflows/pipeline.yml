@@ -164,7 +164,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     permissions:
       actions: read  # 复核首次发布所用的成功构建
-      contents: write  # 需要推送 artifacts 分支；main 状态改由独立 PR 合入
+      contents: write  # 推送 artifacts 分支并维护 Release；不写回默认分支
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1 # zizmor: ignore[artipacked] 需要凭据推送 artifacts
       - name: 安装 Python 环境
