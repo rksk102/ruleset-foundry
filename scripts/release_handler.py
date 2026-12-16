@@ -39,8 +39,6 @@ from utils import (
     beijing_now,
     combined_products_hash,
     file_sha256,
-    load_last_hash,
-    save_last_hash,
 )
 
 REPO_ROOT = str(Path(__file__).resolve().parent.parent)
@@ -981,16 +979,14 @@ def run_gh_bytes(cmd_list, max_bytes=None):
                     process.stdout.close()
 
 
-def should_publish(current_hash, last_hash, enabled, force=False):
+def should_publish(release, release_tag, enabled, force=False):
     if force:
-        return True, "强制发布（artifacts 分支缺失等场景，由流水线显式要求）"
+        return True, "已显式要求强制发布"
     if not enabled:
         return True, "变更检测已关闭"
-    if not last_hash:
-        return True, "首次发布"
-    if last_hash != current_hash:
-        return True, "检测到变化"
-    return False, "内容无变化"
+    if release is None or release["draft"] or latest_rules_release_tag() != release_tag:
+        return True, "当前字节版本尚未成为 latest"
+    return False, "latest 已确认包含当前内容"
 
 
 def validate_zip_inputs():
@@ -1650,6 +1646,8 @@ def process_release(tag, digest, plan, tag_date, tag_time, *, planning_products=
     endpoint = f"repos/{{owner}}/{{repo}}/releases/{release_id}"
     if run_gh(["api", endpoint, "--method", "PATCH", "-f", "make_latest=true"]) is None:
         raise ReleaseError("无法将已公开 Release 标记为 latest")
+    if latest_rules_release_tag() != tag:
+        raise ReleaseError("无法回读确认当前 Release 已成为 latest")
 
 
 def main():
@@ -1663,7 +1661,7 @@ def main():
         return
 
     txt_dir, mrs_dir = product_dirs()
-    combined_hash, c1, c2 = combined_products_hash(txt_dir, mrs_dir, format_tag=manifest.MANIFEST_MAGIC)
+    _, c1, c2 = combined_products_hash(txt_dir, mrs_dir, format_tag=manifest.MANIFEST_MAGIC)
     planning = "--needs-publish" in args
     if not planning:
         group_start("处理发布")
@@ -1677,12 +1675,7 @@ def main():
         release_tag = current_release_tag(digest)
         plan = prepare_release_plan(release_tag, digest, planning_products=planning_products)
         force = os.getenv("FORCE_RELEASE", "").lower() in ("1", "true", "yes")
-        publish, why = should_publish(combined_hash, load_last_hash(), CHANGE_DETECTION, force=force)
-        if not publish:
-            release = plan[0]
-            publish = release is None or release["draft"] or latest_rules_release_tag() != release_tag
-            if publish:
-                why = "当前字节版本尚未成为 latest"
+        publish, why = should_publish(plan[0], release_tag, CHANGE_DETECTION, force=force)
         if planning:
             print("true" if publish else "false")
             return
@@ -1693,10 +1686,6 @@ def main():
                 release_tag, digest, plan, now_bj.strftime("%Y-%m-%d"), now_bj.strftime("%H:%M:%S"),
                 planning_products=planning_products,
             )
-            ensure_publish_current()
-            if CHANGE_DETECTION:
-                save_last_hash(combined_hash)
-                info("  已保存当前内容哈希")
         ensure_publish_current()
         cleanup_old_releases(release_tag)
     except ReleaseError as exc:

@@ -4,7 +4,7 @@
 `.product-sha256` 标记只是一份声明，不能当作内容证明。本模块给出可测试的
 最小对账：递归 tree 的路径集合、普通 blob 类型与逐文件原始字节。
 
-公开分支只承载规则产物：TXT 根目录的 `products.manifest` 仅用于发布校验，
+公开分支承载规则产物和下载清单：TXT 根目录的 `products.manifest` 仅用于发布校验，
 既不要求出现在分支中，也不允许继续留在分支里（残留即视为多余文件重推）。
 
 退出码：0 = 完全一致；10 = 内容不一致（调用方应重推）；2 = 无法完成对账
@@ -184,11 +184,16 @@ def main(argv=None):
     parser.add_argument("--txt-dir", required=True, help="merged TXT 产物目录（相对工作区根目录）")
     parser.add_argument("--mrs-dir", required=True, help="MRS 产物目录（相对工作区根目录）")
     parser.add_argument("--marker", default=DEFAULT_MARKER, help="分支根目录的产品哈希标记文件")
+    parser.add_argument("--readme", type=Path, help="对账本轮生成的产物清单")
     args = parser.parse_args(argv)
 
     try:
         root = repository_root()
         local = published_local_files(args.txt_dir, args.mrs_dir, root)
+        if args.readme is not None:
+            if not local:
+                raise TreeError("本地没有可对账的产物")
+            local["README.md"] = args.readme
         entries = list_tree(args.ref)
         problems = compare_tree(entries, local, object_format(), _allowed_controls(args.marker))
     except TreeError as exc:

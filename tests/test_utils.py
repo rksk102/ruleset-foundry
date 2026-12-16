@@ -235,28 +235,6 @@ class TestCombinedProductsHash:
         assert combined.count("|") == 3
 
 
-class TestHashStatePersistence:
-    def test_load_missing_returns_none(self, tmp_path):
-        assert utils.load_last_hash(str(tmp_path / "absent.sha256")) is None
-
-    def test_load_strips_whitespace(self, tmp_path):
-        target = tmp_path / "h.sha256"
-        target.write_text("  abc  \n", encoding="utf-8")
-        assert utils.load_last_hash(str(target)) == "abc"
-
-    def test_save_creates_deep_parent_dirs_and_leaves_no_temp_file(self, tmp_path):
-        target = tmp_path / "deep" / "nested" / "h.sha256"
-        utils.save_last_hash("abc123", str(target))
-        assert utils.load_last_hash(str(target)) == "abc123"
-        assert [p.name for p in target.parent.iterdir()] == ["h.sha256"]
-
-    def test_save_overwrites(self, tmp_path):
-        target = tmp_path / "h.sha256"
-        utils.save_last_hash("one", str(target))
-        utils.save_last_hash("two", str(target))
-        assert utils.load_last_hash(str(target)) == "two"
-
-
 class TestNormalizePolicy:
     def test_block_synonyms(self):
         for raw in ["reject", "reject-list", "block", "deny", "ads", "adblock", "REJECT"]:

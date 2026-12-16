@@ -258,19 +258,6 @@ def combined_products_hash(txt_dir="merged-rules", mrs_dir="merged-rules-mrs", f
     return f"{h1}|{h2}|{c1}|{c2}", c1, c2
 
 
-def load_last_hash(hash_file="state/release.sha256"):
-    hp = Path(hash_file)
-    if hp.exists():
-        return hp.read_text(encoding="utf-8").strip()
-    return None
-
-
-def save_last_hash(hash_value, hash_file="state/release.sha256"):
-    hp = Path(hash_file)
-    hp.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write(str(hp), hash_value)
-
-
 _COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 

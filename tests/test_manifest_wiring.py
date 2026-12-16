@@ -130,8 +130,6 @@ class ReleaseRun:
                 self.state.add_build(run_id, attempt, os.environ["GITHUB_SHA"])
             patch.setattr(release_handler, "run_gh", self.state)
             patch.setattr(release_handler, "run_gh_bytes", self.state.bytes)
-            patch.setattr(release_handler, "load_last_hash", lambda: None)
-            patch.setattr(release_handler, "save_last_hash", lambda _hash: None)
             self._patches = stack.pop_all()
         return self
 

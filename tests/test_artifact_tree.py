@@ -93,6 +93,22 @@ def test_identical_products_match(repo, monkeypatch):
     assert run() == 0
 
 
+def test_inventory_drift_requires_repush_even_when_product_marker_matches(repo, monkeypatch):
+    monkeypatch.chdir(repo)
+    inventory = repo / "new-readme.md"
+    inventory.write_text("inventory B\n", encoding="utf-8")
+    assert run("--readme", str(inventory)) == artifact_tree.MISMATCH_EXIT
+
+    published = repo / "README.md"
+    published.write_text("inventory A\n", encoding="utf-8")
+    git(repo, "add", "README.md")
+    git(repo, "commit", "-qm", "inventory A")
+    assert run("--readme", str(inventory)) == artifact_tree.MISMATCH_EXIT
+
+    inventory.write_bytes(published.read_bytes())
+    assert run("--readme", str(inventory)) == 0
+
+
 def test_root_control_files_are_allowed(repo, monkeypatch):
     monkeypatch.chdir(repo)
     # 控制文件不在产物目录内，只有被显式放行时才不计为“分支多出”。

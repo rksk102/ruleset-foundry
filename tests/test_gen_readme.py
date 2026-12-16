@@ -31,25 +31,6 @@ class TestFormatSize:
         assert out.endswith(" GB")
 
 
-class TestTimeBadge:
-    def test_explicit_time_used_verbatim(self):
-        url = gen_readme.get_time_badge("2026--10--05%2006%3A12")
-        assert f"{gen_readme.BADGE_LABEL}-2026--10--05%2006%3A12-blue" in url
-        assert "style=flat-square" in url
-
-    def test_none_falls_back_to_now(self):
-        url = gen_readme.get_time_badge(None)
-        m = gen_readme.BADGE_TIME_RE.search(url)
-        assert m, f"徽章 URL 应能被 BADGE_TIME_RE 解析: {url}"
-
-    def test_badge_regex_roundtrip(self):
-        encoded = "2026--10--05%2006%3A12"
-        assert gen_readme.BADGE_TIME_RE.search(gen_readme.get_time_badge(encoded)).group(1) == encoded
-
-    def test_badge_regex_rejects_wrong_style(self):
-        assert gen_readme.BADGE_TIME_RE.search("Updated-2026--10--05%2006%3A12-green") is None
-
-
 class TestScanFiles:
     def test_missing_dir_returns_empty(self, tmp_path):
         assert gen_readme.scan_files(str(tmp_path / "nope"), ".txt") == []
@@ -231,72 +212,6 @@ class TestMakeSection:
         assert "0 个文件" in buf.getvalue()
 
 
-class TestResolveBadgeTime:
-    def test_force_release_refreshes_badge(self, monkeypatch):
-        monkeypatch.setenv("FORCE_RELEASE", "true")
-        monkeypatch.setattr(gen_readme, "combined_products_hash", lambda *a, **k: ("same", 1, 1))
-        monkeypatch.setattr(gen_readme, "load_last_hash", lambda: "same")
-        assert gen_readme.resolve_badge_time() is None
-
-    def test_disabled_change_detection_returns_none(self, monkeypatch):
-        monkeypatch.setattr(gen_readme, "get", lambda *a, **k: False)
-        assert gen_readme.resolve_badge_time() is None
-
-    def test_missing_readme_returns_none(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(gen_readme, "README_FILE", str(tmp_path / "absent.md"))
-        monkeypatch.setattr(gen_readme, "combined_products_hash", lambda *a, **k: ("h", 1, 1))
-        monkeypatch.setattr(gen_readme, "load_last_hash", lambda: "h")
-        assert gen_readme.resolve_badge_time() is None
-
-    def test_unchanged_products_reuse_existing_badge(self, tmp_path, monkeypatch):
-        readme = tmp_path / "README.md"
-        write(readme, "x\n" + gen_readme.get_time_badge("2026--01--02%2003%3A04") + "\n")
-        monkeypatch.setattr(gen_readme, "README_FILE", str(readme))
-        monkeypatch.setattr(gen_readme, "combined_products_hash", lambda *a, **k: ("same", 1, 1))
-        monkeypatch.setattr(gen_readme, "load_last_hash", lambda: "same")
-        assert gen_readme.resolve_badge_time() == "2026--01--02%2003%3A04"
-
-    def test_changed_products_start_fresh(self, tmp_path, monkeypatch):
-        readme = tmp_path / "README.md"
-        write(readme, gen_readme.get_time_badge("2026--01--02%2003%3A04") + "\n")
-        monkeypatch.setattr(gen_readme, "README_FILE", str(readme))
-        monkeypatch.setattr(gen_readme, "combined_products_hash", lambda *a, **k: ("new", 1, 1))
-        monkeypatch.setattr(gen_readme, "load_last_hash", lambda: "old")
-        assert gen_readme.resolve_badge_time() is None
-
-    def test_hash_error_returns_none(self, monkeypatch):
-        def boom():
-            raise OSError("no products")
-
-        monkeypatch.setattr(gen_readme, "combined_products_hash", boom)
-        assert gen_readme.resolve_badge_time() is None
-
-    def test_last_hash_read_error_returns_none(self, monkeypatch):
-        def boom():
-            raise OSError("state 不可读")
-
-        monkeypatch.setattr(gen_readme, "combined_products_hash", lambda *a, **k: ("h", 1, 1))
-        monkeypatch.setattr(gen_readme, "load_last_hash", boom)
-        assert gen_readme.resolve_badge_time() is None
-
-    def test_last_hash_decode_error_returns_none(self, monkeypatch):
-        def boom():
-            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
-
-        monkeypatch.setattr(gen_readme, "combined_products_hash", lambda *a, **k: ("h", 1, 1))
-        monkeypatch.setattr(gen_readme, "load_last_hash", boom)
-        assert gen_readme.resolve_badge_time() is None
-
-    def test_legacy_updated_badge_time_inherited(self, tmp_path, monkeypatch):
-        """旧版 Updated-...-blue 徽章格式的时间应被 legacy 正则继承。"""
-        readme = tmp_path / "README.md"
-        write(readme, "x\nhttps://img.shields.io/badge/Updated-2026--01--02%2003%3A04-blue?style=flat-square&logo=github\n")
-        monkeypatch.setattr(gen_readme, "README_FILE", str(readme))
-        monkeypatch.setattr(gen_readme, "combined_products_hash", lambda *a, **k: ("same", 1, 1))
-        monkeypatch.setattr(gen_readme, "load_last_hash", lambda: "same")
-        assert gen_readme.resolve_badge_time() == "2026--01--02%2003%3A04"
-
-
 class TestStaticSections:
     def test_keeps_semantics_table(self):
         text = gen_readme.make_static_sections()
@@ -457,38 +372,40 @@ class TestConfiguredOutputPaths:
 
 class TestMakePageHeader:
     def test_contains_short_repo_name_and_badge(self):
-        html = gen_readme.make_page_header("2026--01--02%2003%3A04")
+        html = gen_readme.make_page_header()
         short = gen_readme.REPO_NAME.split("/")[-1]
         assert f"<h1>{short}</h1>" in html
         assert f"github.com/{gen_readme.REPO_NAME}" in html
-        assert f"{gen_readme.BADGE_LABEL}-2026--01--02%2003%3A04-blue" in html
         assert html.startswith('<div align="center">')
 
     def test_build_badge_has_no_hardcoded_status_color(self):
-        html = gen_readme.make_page_header(None)
+        html = gen_readme.make_page_header()
         assert "color=2ea44f" not in html
         assert 'alt="Build status"' in html
 
-    def test_no_repo_size_badge_and_updated_links_to_releases(self):
-        html = gen_readme.make_page_header(None)
-        assert "repo-size" not in html
-        assert 'href="#"' not in html
-        assert f"github.com/{gen_readme.REPO_NAME}/releases" in html
-
-    def test_now_badge_when_no_time(self):
-        html = gen_readme.make_page_header(None)
-        assert gen_readme.BADGE_TIME_RE.search(html)
-
 
 class TestMain:
+    def test_landing_can_be_generated_without_live_products(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+        isolate_readme_paths(monkeypatch, tmp_path, tmp_path / "README.md")
+
+        gen_readme.main([])
+
+        out = (tmp_path / "README.md").read_text(encoding="utf-8")
+        assert "https://github.com/owner/repo/tree/artifacts" in out
+        assert "@artifacts/merged-rules-mrs/" in out
+        assert "## 产物清单" not in out
+
     def run_main(self, tmp_path, monkeypatch):
         monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+        monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
         isolate_readme_paths(monkeypatch, tmp_path, tmp_path / "README.md")
         write(tmp_path / "merged-rules" / "block" / "A" / "a.txt", "a.com\n")
         write(tmp_path / "merged-rules-mrs" / "block" / "A" / "a.mrs", "MRS!")
         write_quickstart_mrs_placeholders(tmp_path)
-        gen_readme.main([])
-        return (tmp_path / "README.md").read_text(encoding="utf-8")
+        gen_readme.main(["--inventory"])
+        assert not (tmp_path / "README.md").exists()
+        return (tmp_path / "artifacts-readme.md").read_text(encoding="utf-8")
 
     def test_writes_readme_with_both_sections(self, tmp_path, monkeypatch):
         out = self.run_main(tmp_path, monkeypatch)
@@ -559,22 +476,24 @@ class TestPreflight:
         assert not (tmp_path / "README.md").exists()
 
     def test_missing_dirs_refuse_overwrite(self, tmp_path, monkeypatch):
-        readme = tmp_path / "README.md"
+        readme = tmp_path / "artifacts-readme.md"
         readme.write_text("旧内容\n", encoding="utf-8")
         monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+        monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
         self.isolate(tmp_path, monkeypatch)
         with pytest.raises(SystemExit) as exc:
-            gen_readme.main([])
+            gen_readme.main(["--inventory"])
         assert exc.value.code != 0
         assert readme.read_text(encoding="utf-8") == "旧内容\n"
 
     def test_empty_preview_does_not_publish_missing_quickstart_links(self, tmp_path, monkeypatch):
         monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+        monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
         self.isolate(tmp_path, monkeypatch)
-        readme = tmp_path / "README.md"
+        readme = tmp_path / "artifacts-readme.md"
         readme.write_text("旧内容\n", encoding="utf-8")
         with pytest.raises(SystemExit) as exc:
-            gen_readme.main(["--allow-placeholder", "--allow-empty"])
+            gen_readme.main(["--inventory", "--allow-placeholder", "--allow-empty"])
         assert exc.value.code == 1
         assert readme.read_text(encoding="utf-8") == "旧内容\n"
 

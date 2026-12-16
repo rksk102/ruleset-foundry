@@ -93,6 +93,7 @@ class TestReadmeWiring:
         references = quickstart_references()
         use_local_config(work_dir, monkeypatch, [additional, *quickstart_merges()], references)
         monkeypatch.setenv("GITHUB_REPOSITORY", "rksk102/ruleset-foundry")
+        monkeypatch.setenv("RUNNER_TEMP", str(work_dir))
         readme = work_dir / "README.md"
         isolate(work_dir, monkeypatch, readme)
         write_paired_product(work_dir, references["block"], b"ads.example.com\n")
@@ -100,9 +101,10 @@ class TestReadmeWiring:
         write_paired_product(work_dir, references["policy"], b"proxy.example.com\n")
         write_paired_product(work_dir, "block/domain/other/additional.txt", b"extra.example.com\n")
 
-        gen_readme.main([])
+        gen_readme.main(["--inventory"])
 
-        quickstart, inventory = readme.read_text(encoding="utf-8").split("## 产物清单", 1)
+        published = work_dir / "artifacts-readme.md"
+        quickstart, inventory = published.read_text(encoding="utf-8").split("## 产物清单", 1)
         assert_current_quickstart_urls(quickstart)
         assert quickstart.count("format: mrs") == 3
         assert "additional.mrs" not in quickstart

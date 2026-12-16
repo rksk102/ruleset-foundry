@@ -5,11 +5,6 @@ allowed_authors:
   - dependabot[bot]
 automation_author_id: 353460148
 automation_prs:
-  - head_branch: automation/release-state
-    group: release-state
-    allowed_paths:
-      - README.md
-      - state/release.sha256
   - head_branch: automation/mihomo-kernel
     group: mihomo-kernel
     allowed_paths:

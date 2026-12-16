@@ -46,7 +46,7 @@ def run_cli(root, caller, entry):
         GITHUB_REPOSITORY="example/rules",
         GITHUB_STEP_SUMMARY=str(root / "step-summary.md"),
     )
-    args = ["--print-hash"] if entry == "release_handler.py" else []
+    args = {"release_handler.py": ["--print-hash"], "gen_readme.py": ["--inventory"]}.get(entry, [])
     return subprocess.run(
         [sys.executable, str(root / "scripts" / entry), *args],
         cwd=caller, env=env, capture_output=True, text=True, timeout=15,
