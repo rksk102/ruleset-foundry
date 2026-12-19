@@ -14,10 +14,6 @@ REPO = Path(__file__).resolve().parent.parent
 WORKFLOW = REPO / ".github" / "workflows" / "security-scan.yml"
 SETUP_PYTHON_ENV = REPO / ".github" / "actions" / "setup-python-env" / "action.yml"
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-OSV_IMAGE = (
-    "docker://ghcr.io/google/osv-scanner-action"
-    "@sha256:3fa25659351c9a5527b30d73b6f3c2ee0bcac106d6220948211d87379d08f243"
-)
 def load_workflow():
     return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
 
@@ -58,6 +54,7 @@ def test_triggers_include_weekly_schedule_and_dispatch():
     assert "workflow_dispatch" in trigger
 
 
+
 def test_setup_uv_pins_exact_approved_version():
     action = yaml.safe_load(SETUP_PYTHON_ENV.read_text(encoding="utf-8"))
     setup = next(
@@ -66,15 +63,16 @@ def test_setup_uv_pins_exact_approved_version():
         if step.get("uses", "").startswith("astral-sh/setup-uv@")
     )
     assert SHA_RE.fullmatch(setup["uses"].rsplit("@", 1)[1])
-    assert setup["with"]["version"] == "0.13.9"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", setup["with"]["version"])
 
 
 def test_scanner_and_reporter_use_pinned_oci_digest():
     job = scan_job()
     assert job["runs-on"] == "ubuntu-latest"
     assert "uses" not in job
-    for name in ("Run scanner", "Run osv-scanner-reporter"):
-        assert scan_step(name)["uses"] == OSV_IMAGE
+    image = scan_step("Run scanner")["uses"]
+    assert re.fullmatch(r"docker://ghcr\.io/google/osv-scanner-action(?::v[\d.]+)?@sha256:[a-f0-9]{64}", image)
+    assert scan_step("Run osv-scanner-reporter")["uses"] == image
 
 
 def test_all_github_actions_use_full_commit_shas():

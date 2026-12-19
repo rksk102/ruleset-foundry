@@ -23,8 +23,7 @@ jobs:
     outputs:
       changed: ${{ steps.bump.outputs.changed }}
       tag: ${{ steps.metadata.outputs.tag }}
-      kernel_sha256: ${{ steps.metadata.outputs.kernel_sha256 }}
-      kernel_sha256_arm64: ${{ steps.metadata.outputs.kernel_sha256_arm64 }}
+      kernel_asset_digest: ${{ steps.metadata.outputs.kernel_asset_digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -53,36 +52,6 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/scripts
         run: python3 scripts/kernel_pin.py --emit
-
-  validate_arm64:
-    name: "ARM64 内核实机验证"
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
-    needs: prepare
-    if: needs.prepare.outputs.changed == 'true'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: 安装 Python 环境
-        uses: ./.github/actions/setup-python-env
-        with:
-          runtime-only: 'true'
-      - name: 在干净检出中重建配置
-        env:
-          PYTHONPATH: ${{ github.workspace }}/scripts
-          TAG: ${{ needs.prepare.outputs.tag }}
-          KERNEL_SHA256: ${{ needs.prepare.outputs.kernel_sha256 }}
-          KERNEL_SHA256_ARM64: ${{ needs.prepare.outputs.kernel_sha256_arm64 }}
-        run: >-
-          python3 scripts/kernel_pin.py --apply
-          --tag "$TAG"
-          --kernel-sha256 "$KERNEL_SHA256"
-          --kernel-sha256-arm64 "$KERNEL_SHA256_ARM64"
-      - name: 校验 ARM64 内核
-        env:
-          PYTHONPATH: ${{ github.workspace }}/scripts
-        run: python3 scripts/convert_mrs.py --verify-current-kernel
 
   validate_amd64:
     name: "AMD64 内核实机验证与独立复核"
@@ -116,13 +85,11 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/scripts
           TAG: ${{ needs.prepare.outputs.tag }}
-          KERNEL_SHA256: ${{ needs.prepare.outputs.kernel_sha256 }}
-          KERNEL_SHA256_ARM64: ${{ needs.prepare.outputs.kernel_sha256_arm64 }}
+          KERNEL_ASSET_DIGEST: ${{ needs.prepare.outputs.kernel_asset_digest }}
         run: >-
           python3 scripts/kernel_pin.py --apply
           --tag "$TAG"
-          --kernel-sha256 "$KERNEL_SHA256"
-          --kernel-sha256-arm64 "$KERNEL_SHA256_ARM64"
+          --kernel-asset-digest "$KERNEL_ASSET_DIGEST"
       - name: 独立复核实时 latest 与版本单调性
         env:
           PYTHONPATH: ${{ github.workspace }}/scripts
@@ -195,14 +162,14 @@ jobs:
       - name: 校验 AMD64 内核
         env:
           PYTHONPATH: ${{ github.workspace }}/scripts
-        run: python3 scripts/convert_mrs.py --verify-current-kernel
+        run: python3 scripts/convert_mrs.py --verify-current-kernel --force-download
 
   commit:
     name: "提交内核钉扎"
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [prepare, validate_arm64, validate_amd64]
-    if: needs.prepare.outputs.changed == 'true' && needs.validate_arm64.result == 'success' && needs.validate_amd64.result == 'success' && (github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    needs: [prepare, validate_amd64]
+    if: needs.prepare.outputs.changed == 'true' && needs.validate_amd64.result == 'success' && (github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     permissions:
       contents: read
     steps:
@@ -217,13 +184,11 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/scripts
           TAG: ${{ needs.prepare.outputs.tag }}
-          KERNEL_SHA256: ${{ needs.prepare.outputs.kernel_sha256 }}
-          KERNEL_SHA256_ARM64: ${{ needs.prepare.outputs.kernel_sha256_arm64 }}
+          KERNEL_ASSET_DIGEST: ${{ needs.prepare.outputs.kernel_asset_digest }}
         run: >-
           python3 scripts/kernel_pin.py --apply
           --tag "$TAG"
-          --kernel-sha256 "$KERNEL_SHA256"
-          --kernel-sha256-arm64 "$KERNEL_SHA256_ARM64"
+          --kernel-asset-digest "$KERNEL_ASSET_DIGEST"
       - name: 生成 ruleset-deps-merger 安装令牌
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
@@ -243,7 +208,7 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           REPOSITORY: ${{ github.repository }}
           PR_BODY: |
-            由默认分支内核升级工作流生成，仅更新 config.yaml；AMD64 与 ARM64 内核均已验证。
+            由默认分支内核升级工作流生成，仅更新 config.yaml；AMD64 内核已验证。
 
             Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -273,7 +238,7 @@ jobs:
     name: "失败告警"
     runs-on: ubuntu-latest
     timeout-minutes: 3
-    needs: [prepare, validate_arm64, validate_amd64, commit]
+    needs: [prepare, validate_amd64, commit]
     if: always() && (github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     permissions:
       issues: write
@@ -284,7 +249,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           R_PREPARE: ${{ needs.prepare.result }}
-          R_VALIDATE: ${{ needs.validate_arm64.result }}
           R_VALIDATE_AMD64: ${{ needs.validate_amd64.result }}
           R_COMMIT: ${{ needs.commit.result }}
           CHANGED: ${{ needs.prepare.outputs.changed }}
@@ -294,16 +258,16 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          RESULTS="prepare=$R_PREPARE validate_arm64=$R_VALIDATE validate_amd64=$R_VALIDATE_AMD64 commit=$R_COMMIT changed=$CHANGED"
+          RESULTS="prepare=$R_PREPARE validate_amd64=$R_VALIDATE_AMD64 commit=$R_COMMIT changed=$CHANGED"
           echo "本轮结果: $RESULTS"
           TITLE="[告警] Mihomo 内核自动升级失败"
           NUMBER=$(gh issue list --state open --limit 1000 --json number,title \
             --jq "[.[] | select(.title == \"$TITLE\") | .number] | first // empty")
           FAILED=0
-          if echo "$R_PREPARE $R_VALIDATE $R_VALIDATE_AMD64 $R_COMMIT" | grep -qE "failure|cancelled"; then
+          if echo "$R_PREPARE $R_VALIDATE_AMD64 $R_COMMIT" | grep -qE "failure|cancelled"; then
             FAILED=1
           fi
-          if [ "$CHANGED" = "true" ] && { [ "$R_VALIDATE" != "success" ] || [ "$R_VALIDATE_AMD64" != "success" ] || [ "$R_COMMIT" != "success" ]; }; then
+          if [ "$CHANGED" = "true" ] && { [ "$R_VALIDATE_AMD64" != "success" ] || [ "$R_COMMIT" != "success" ]; }; then
             FAILED=1
           fi
           if [ "$FAILED" -eq 0 ]; then

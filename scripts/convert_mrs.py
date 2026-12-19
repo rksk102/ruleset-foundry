@@ -6,7 +6,6 @@ import json
 import os
 import platform
 import re
-import shutil
 import stat
 import struct
 import subprocess
@@ -20,7 +19,7 @@ from urllib.parse import urlsplit
 
 import config_loader
 import mrs_format
-from config_loader import ConfigError, get
+from config_loader import KERNEL_DIGEST_RE, ConfigError, get
 from logger import error, gh_error, group_end, group_start, info, success, warning
 from utils import (
     anchor_cwd_to_repo_root,
@@ -39,28 +38,23 @@ try:
     DST_ROOT = get("paths", "mrs_output_dir", default="merged-rules-mrs")
     REPO_API = get("mihomo", "repo_api", default="https://api.github.com/repos/MetaCubeX/mihomo/releases/latest")
     PINNED_VERSION = (get("mihomo", "pinned_version", default="") or "").strip()
-    EXPECTED_SHA = (get("mihomo", "kernel_sha256", default="") or "").strip().lower()
-    EXPECTED_SHA_ARM64 = (get("mihomo", "kernel_sha256_arm64", default="") or "").strip().lower()
+    EXPECTED_DIGEST = get("mihomo", "kernel_asset_digest", default="")
     KERNEL_CACHE_DIR = Path(get("mihomo", "kernel_cache_path", default=".cache/mihomo-kernel"))
 except ConfigError as _cfg_err:
     gh_error(f"配置校验失败: {_cfg_err}")
     sys.exit(1)
 KERNEL_BIN = str(KERNEL_CACHE_DIR / "mihomo")
-VERSION_FILE = KERNEL_CACHE_DIR / "version.txt"
 MAX_KERNEL_BYTES = 100 * 1024 * 1024
 CONVERT_TIMEOUT = 120
 RELEASE_TOTAL_TIMEOUT = 90
 DOWNLOAD_TOTAL_TIMEOUT = 300
-SUPPORTED_KERNEL_ARCHES = ("amd64", "arm64")
-ELF_MACHINES = {"amd64": 0x3E, "arm64": 0xB7}
+ELF_MACHINE_AMD64 = 0x3E
 
 
 def normalize_kernel_arch(machine):
     normalized = (machine or "").strip().lower()
     if normalized in ("x86_64", "amd64"):
         return "amd64"
-    if normalized in ("aarch64", "arm64"):
-        return "arm64"
     return None
 
 
@@ -68,22 +62,13 @@ def current_kernel_arch():
     return normalize_kernel_arch(platform.machine())
 
 
-def kernel_sha_key(arch):
-    if arch == "amd64":
-        return "kernel_sha256"
-    if arch == "arm64":
-        return "kernel_sha256_arm64"
-    raise ValueError(f"不支持的内核架构: {arch!r}")
-
-
-def expected_kernel_sha(arch):
-    return EXPECTED_SHA if arch == "amd64" else EXPECTED_SHA_ARM64
-
-
-def _kernel_cache_paths(arch):
-    if arch not in SUPPORTED_KERNEL_ARCHES:
-        raise ValueError(f"不支持的内核架构: {arch!r}")
-    return KERNEL_CACHE_DIR / arch / "mihomo", KERNEL_CACHE_DIR / arch / "version.txt"
+def _kernel_cache_paths(digest):
+    if not isinstance(digest, str) or not KERNEL_DIGEST_RE.fullmatch(digest):
+        raise ValueError("缺少有效 kernel_asset_digest")
+    directory = KERNEL_CACHE_DIR / "amd64" / digest.removeprefix("sha256:")
+    if not all(is_repo_subdir(path) for path in (directory, directory / "mihomo.gz", directory / "mihomo")):
+        raise ValueError("内核缓存路径超出仓库或指向受保护目录")
+    return directory / "mihomo", directory / "mihomo.gz"
 
 
 def ensure_kernel_platform():
@@ -95,7 +80,7 @@ def ensure_kernel_platform():
         sys.exit(1)
     arch = current_kernel_arch()
     if arch is None:
-        error(f"  不支持的 Linux CPU 架构: {platform.machine()!r}；当前仅支持 x86_64/amd64 与 aarch64/arm64")
+        error(f"  不支持的 Linux CPU 架构: {platform.machine()!r}；当前仅支持 x86_64/amd64")
         sys.exit(1)
     return arch
 
@@ -110,10 +95,8 @@ def ensure_config_usable():
     sys.exit(1)
 
 
-def expected_kernel_asset_name(tag_name, arch="amd64"):
-    if arch not in SUPPORTED_KERNEL_ARCHES:
-        raise ValueError(f"不支持的内核架构: {arch!r}")
-    return f"mihomo-linux-{arch}-{tag_name}.gz"
+def expected_kernel_asset_name(tag_name):
+    return f"mihomo-linux-amd64-{tag_name}.gz"
 
 
 def release_api_url(pinned_version, repo_api=None):
@@ -167,45 +150,36 @@ def _set_response_timeout(resp, deadline, operation):
         sock.settimeout(remaining)
 
 
-def select_kernel_asset(assets, tag_name, arch="amd64"):
+def select_kernel_asset(assets, tag_name):
     """按官方命名规则取指定架构压缩包；命名不符即返回 None（调用方 fail-closed）。"""
     if not tag_name:
         return None
-    want = expected_kernel_asset_name(tag_name, arch)
-    for asset in assets:
-        if asset["name"] == want:
-            return {
-                "name": asset["name"],
-                "url": asset["browser_download_url"],
-                "digest": asset.get("digest") or "",
-            }
-    return None
+    matches = [asset for asset in assets if asset["name"] == expected_kernel_asset_name(tag_name)]
+    if len(matches) != 1:
+        return None
+    asset = matches[0]
+    return {
+        "name": asset["name"],
+        "url": asset["browser_download_url"],
+        "digest": asset.get("digest") or "",
+    }
 
 
-def verify_kernel_file(path, expected_sha, expected_magic=b"\x7fELF", require_sha=False, expected_arch=None):
+def verify_kernel_file(path, expected_sha):
     with open(path, "rb") as f:
         header = f.read(20)
-    magic = header[: len(expected_magic)]
-    if magic != expected_magic:
+    magic = header[:4]
+    if magic != b"\x7fELF":
         raise ValueError(f"内核不是有效 ELF 文件（magic={magic!r}）")
-    if expected_arch is not None:
-        if expected_arch not in ELF_MACHINES:
-            raise ValueError(f"不支持的内核架构: {expected_arch!r}")
-        if len(header) < 20:
-            raise ValueError("ELF 头不完整，无法校验内核架构")
-        actual_machine = struct.unpack_from("<H", header, 18)[0]
-        expected_machine = ELF_MACHINES[expected_arch]
-        if actual_machine != expected_machine:
-            raise ValueError(
-                f"内核架构不匹配：期望 {expected_arch} (e_machine={expected_machine:#x})，"
-                f"实际 e_machine={actual_machine:#x}"
-            )
+    if len(header) < 20:
+        raise ValueError("ELF 头不完整，无法校验内核架构")
+    actual_machine = struct.unpack_from("<H", header, 18)[0]
+    if actual_machine != ELF_MACHINE_AMD64:
+        raise ValueError(f"内核架构不匹配：期望 AMD64，实际 e_machine={actual_machine:#x}")
 
     actual = file_sha256(path)
     if not expected_sha:
-        if require_sha:
-            raise ValueError("缺少 kernel_sha256，拒绝以仅校验 ELF magic 的方式降级使用内核")
-        return actual
+        raise ValueError("缺少可信解压 SHA-256，拒绝执行内核")
     if actual != expected_sha:
         raise ValueError(f"内核哈希不匹配：期望 {expected_sha}，实际 {actual}")
     return actual
@@ -243,25 +217,23 @@ def _fetch_latest_release_info(max_retries=3, pinned=None):
 
 def _download_kernel(download_url, expected_digest=None, max_retries=3, output_path=None):
     _require_https(download_url, "内核下载地址")
-    if not isinstance(expected_digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", expected_digest):
+    if not isinstance(expected_digest, str) or not KERNEL_DIGEST_RE.fullmatch(expected_digest):
         raise ValueError("资产 digest 必须为 sha256: 加 64 位小写十六进制字符")
     want = expected_digest.removeprefix("sha256:")
     deadline = time.monotonic() + DOWNLOAD_TOTAL_TIMEOUT
     last_err = None
-    target_path = Path(output_path or KERNEL_BIN)
+    target_path = Path(output_path or Path(KERNEL_BIN).with_suffix(".gz"))
     target_path.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(max_retries):
         temp_path = None
         try:
             remaining = _remaining_time(deadline, "下载内核")
             fd, temp_name = tempfile.mkstemp(prefix=f".{target_path.name}.", suffix=".tmp", dir=target_path.parent)
-            os.close(fd)
             temp_path = Path(temp_name)
             dl_req = urllib.request.Request(download_url)
-            with _open_url(dl_req, timeout=min(120, remaining)) as dl_resp:
+            with os.fdopen(fd, "wb") as target, _open_url(dl_req, timeout=min(120, remaining)) as dl_resp:
                 _require_https(getattr(dl_resp, "url", download_url), "内核下载响应")
                 digest = hashlib.sha256()
-                buf = io.BytesIO()
                 total = 0
                 while True:
                     _set_response_timeout(dl_resp, deadline, "读取内核下载")
@@ -273,28 +245,12 @@ def _download_kernel(download_url, expected_digest=None, max_retries=3, output_p
                     if total > MAX_KERNEL_BYTES:
                         raise ValueError(f"内核压缩包超过上限 {MAX_KERNEL_BYTES} 字节，已中止")
                     digest.update(chunk)
-                    buf.write(chunk)
+                    target.write(chunk)
 
                 actual_digest = digest.hexdigest()
                 if actual_digest != want:
                     raise ValueError(f"内核资产摘要不匹配：期望 {want}，实际 {actual_digest}")
 
-                buf.seek(0)
-                with gzip.GzipFile(fileobj=buf) as gz:
-                    written = 0
-                    with open(temp_path, "wb") as f:
-                        while True:
-                            _remaining_time(deadline, "解压内核")
-                            chunk = gz.read(65536)
-                            _remaining_time(deadline, "解压内核")
-                            if not chunk:
-                                break
-                            written += len(chunk)
-                            if written > MAX_KERNEL_BYTES:
-                                raise ValueError(f"内核解压后超过上限 {MAX_KERNEL_BYTES} 字节，已中止")
-                            f.write(chunk)
-            st = os.stat(temp_path)
-            os.chmod(temp_path, st.st_mode | stat.S_IEXEC)
             os.replace(temp_path, target_path)
             temp_path = None
             return
@@ -309,6 +265,34 @@ def _download_kernel(download_url, expected_digest=None, max_retries=3, output_p
                 with contextlib.suppress(OSError):
                     temp_path.unlink()
     raise last_err
+
+
+def _unpack_kernel(archive, expected_digest, candidate):
+    with open(archive, "rb") as source:
+        compressed = source.read(MAX_KERNEL_BYTES + 1)
+    if len(compressed) > MAX_KERNEL_BYTES:
+        raise ValueError("内核压缩包超过上限")
+    actual_digest = "sha256:" + hashlib.sha256(compressed).hexdigest()
+    if actual_digest != expected_digest:
+        raise ValueError(f"内核资产摘要不匹配：期望 {expected_digest}，实际 {actual_digest}")
+    deadline = time.monotonic() + DOWNLOAD_TOTAL_TIMEOUT
+    digest = hashlib.sha256()
+    written = 0
+    with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream, open(candidate, "wb") as target:
+        while True:
+            _remaining_time(deadline, "解压内核")
+            chunk = stream.read(65536)
+            _remaining_time(deadline, "解压内核")
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > MAX_KERNEL_BYTES:
+                raise ValueError("内核解压后超过上限")
+            digest.update(chunk)
+            target.write(chunk)
+    actual_sha = verify_kernel_file(candidate, digest.hexdigest())
+    os.chmod(candidate, 0o700)
+    return actual_sha
 
 
 def _verify_kernel(kernel_bin=None):
@@ -338,145 +322,64 @@ def _atomic_write_text(path, text, mode=None):
                 temp_path.unlink()
 
 
-def _migrate_legacy_kernel_cache(kernel_bin, version_file):
-    legacy_bin = KERNEL_CACHE_DIR / "mihomo"
-    legacy_version = KERNEL_CACHE_DIR / "version.txt"
-    if kernel_bin.exists() or version_file.exists() or not legacy_bin.is_file() or not legacy_version.is_file():
-        return
+def _release_asset(data, tag):
+    if not isinstance(data, dict) or data.get("tag_name") != tag or not is_safe_component(tag):
+        raise ValueError(f"Release tag 与目标版本 {tag!r} 不一致或无效")
+    if not isinstance(data.get("assets"), list):
+        raise ValueError("Release 缺少有效资产列表")
+    asset = select_kernel_asset(data["assets"], tag)
+    if not asset:
+        raise ValueError(f"未找到唯一内核资产 {expected_kernel_asset_name(tag)}")
+    if not isinstance(asset["digest"], str) or not KERNEL_DIGEST_RE.fullmatch(asset["digest"]):
+        raise ValueError("上游未提供有效资产 digest")
+    return asset
+
+
+def _prepare_kernel(archive, digest, kernel_bin, *, asset=None, execute=True):
     kernel_bin.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=".mihomo-legacy-", dir=kernel_bin.parent)
-    temp_path = Path(temp_name)
-    try:
-        with os.fdopen(fd, "wb") as target, open(legacy_bin, "rb") as source:
-            shutil.copyfileobj(source, target, length=1024 * 1024)
-        os.chmod(temp_path, legacy_bin.stat().st_mode)
-        os.replace(temp_path, kernel_bin)
-        temp_path = None
-        _atomic_write_text(version_file, legacy_version.read_text(encoding="utf-8"))
-        info("  已将旧版内核缓存迁移到架构隔离目录")
-    finally:
-        if temp_path is not None:
-            with contextlib.suppress(OSError):
-                temp_path.unlink()
-
-
-def _cached_kernel_usable(tag_name, expected_sha, arch, require_sha=True):
-    if not VERSION_FILE.exists() or not os.path.exists(KERNEL_BIN):
-        return None
-    cached_ver = VERSION_FILE.read_text(encoding="utf-8").strip()
-    if cached_ver != tag_name:
-        return None
-    try:
-        verify_kernel_file(KERNEL_BIN, expected_sha, require_sha=require_sha, expected_arch=arch)
-    except (ValueError, OSError) as e:
-        warning(f"  缓存内核校验失败，将重新下载: {e}")
-        return None
-    if VERSION_FILE.read_text(encoding="utf-8").strip() != cached_ver:
-        warning("  缓存版本在校验期间变化，将重新下载")
-        return None
-    ver_out = _verify_kernel()
-    if ver_out and "Mihomo" in ver_out and VERSION_FILE.read_text(encoding="utf-8").strip() == cached_ver:
-        return ver_out
-    warning("  缓存内核不可运行或版本发生变化，将重新下载")
-    return None
-
-
-def get_latest_mihomo(skip_hash_check=False):
-    global KERNEL_BIN, VERSION_FILE
-
-    group_start("准备 Mihomo 内核")
-    arch = current_kernel_arch()
-    kernel_bin, version_file = _kernel_cache_paths(arch)
-    KERNEL_BIN = str(kernel_bin)
-    VERSION_FILE = version_file
-    expected_sha = "" if skip_hash_check else expected_kernel_sha(arch)
-    published = False
-
-    try:
-        _migrate_legacy_kernel_cache(kernel_bin, version_file)
-        if PINNED_VERSION and expected_sha and not skip_hash_check:
-            cached = _cached_kernel_usable(PINNED_VERSION, expected_sha, arch)
-            if cached:
-                info(f"  使用缓存内核 ({PINNED_VERSION}): {cached}")
-                return
-
-        # 固定 pin 时必须显式按配置 tag 取同一 release 的资产：若在 prepare 之后上游 latest 前进，
-        # 用 latest 的新资产去比配置里的旧 SHA 会永久错配。
-        data = _fetch_latest_release_info(pinned=PINNED_VERSION)
-        tag_name = data.get("tag_name", "") if isinstance(data, dict) else ""
-        if PINNED_VERSION and tag_name != PINNED_VERSION:
-            raise ValueError(f"按 tag {PINNED_VERSION} 查询 release 却返回 tag {tag_name!r}，拒绝使用不一致的资产")
-        if not tag_name:
-            raise ValueError("release 响应缺少 tag_name")
-        info(f"  目标版本: {tag_name}")
-
-        cached = _cached_kernel_usable(tag_name, expected_sha, arch, require_sha=not skip_hash_check)
-        if cached:
-            info(f"  使用缓存内核 ({tag_name}): {cached}")
-            return
-
-        asset = select_kernel_asset(data["assets"], tag_name, arch)
-        if not asset:
-            raise Exception(f"未找到 Linux 内核资产 {expected_kernel_asset_name(tag_name, arch)}")
-
-        info(f"  下载内核: {asset['url']}")
-        if not asset["digest"]:
-            raise ValueError("上游未提供资产 digest，拒绝下载（无法锚定压缩流完整性）")
-        kernel_bin.parent.mkdir(parents=True, exist_ok=True)
-        fd, candidate_name = tempfile.mkstemp(prefix=f".mihomo-{arch}.candidate-", dir=kernel_bin.parent)
-        os.close(fd)
-        candidate = Path(candidate_name)
-        try:
-            _download_kernel(asset["url"], expected_digest=asset["digest"], output_path=candidate)
-            try:
-                actual_sha = verify_kernel_file(
-                    candidate, expected_sha, require_sha=not skip_hash_check, expected_arch=arch
-                )
-            except ValueError as e:
-                error(f"  内核完整性校验失败: {e}")
-                sys.exit(1)
-            if not expected_sha:
-                warning(f"  未配置 kernel_sha256，本次实际哈希: {actual_sha}")
-
+    with tempfile.TemporaryDirectory(prefix=".candidate-", dir=kernel_bin.parent) as directory:
+        candidate = Path(directory) / "mihomo"
+        source = archive
+        if asset is not None:
+            source = Path(directory) / "mihomo.gz"
+            _download_kernel(asset["url"], expected_digest=digest, output_path=source)
+        actual_sha = _unpack_kernel(source, digest, candidate)
+        if execute:
             ver_out = _verify_kernel(str(candidate))
             if not ver_out or "Mihomo" not in ver_out:
-                raise Exception("内核下载后验证失败（mihomo -v 输出异常）")
+                raise ValueError("内核无法运行或版本输出异常")
+            if asset is not None:
+                os.replace(source, archive)
+            os.replace(candidate, kernel_bin)
+            info(f"  内核准备成功: {ver_out}")
+        return actual_sha
 
-            os.replace(candidate, KERNEL_BIN)
-            published = True
-            _atomic_write_text(VERSION_FILE, tag_name)
-            info(f"  内核安装成功: {ver_out}")
-        finally:
-            with contextlib.suppress(OSError):
-                candidate.unlink()
 
-    except SystemExit:
-        raise
-    except Exception as e:
-        error(f"  内核准备失败: {e}")
-        if published:
-            error("  新内核已发布但版本元数据更新失败，拒绝将其当作旧缓存降级")
-            sys.exit(1)
-        if os.path.exists(KERNEL_BIN):
-            warning("  尝试降级使用已缓存的内核...")
+def get_latest_mihomo(*, force_download=False, execute=True):
+    global KERNEL_BIN
+
+    group_start("准备 Mihomo 内核")
+    try:
+        if not PINNED_VERSION or not is_safe_component(PINNED_VERSION):
+            raise ValueError("缺少有效 pinned_version")
+        kernel_bin, archive = _kernel_cache_paths(EXPECTED_DIGEST)
+        KERNEL_BIN = str(kernel_bin)
+        if not force_download and archive.is_file():
             try:
-                verify_kernel_file(KERNEL_BIN, expected_kernel_sha(arch), require_sha=True, expected_arch=arch)
-            except (ValueError, OSError) as ve:
-                error(f"  缓存内核校验失败，拒绝执行: {ve}")
-                sys.exit(1)
-            ver_out = _verify_kernel()
-            if ver_out and "Mihomo" in ver_out:
-                warning(f"  使用缓存内核（版本可能非最新）: {ver_out}")
-                summary_path = os.getenv("GITHUB_STEP_SUMMARY")
-                if summary_path:
-                    with open(summary_path, "a", encoding="utf-8") as f:
-                        f.write(
-                            f"\n> ⚠️ 本次降级使用缓存内核"
-                            f"（目标 {PINNED_VERSION or 'latest'} 准备失败）: "
-                            f"{type(e).__name__}: {e}\n"
-                        )
-                return
-            error("  缓存内核也无法运行或版本输出异常")
+                actual_sha = _prepare_kernel(archive, EXPECTED_DIGEST, kernel_bin, execute=execute)
+            except (OSError, EOFError, ValueError) as exc:
+                warning(f"  缓存内核校验失败，将重新下载: {exc}")
+            else:
+                info(f"  使用已验证的压缩包缓存 ({PINNED_VERSION})")
+                return actual_sha
+
+        data = _fetch_latest_release_info(pinned=PINNED_VERSION)
+        asset = _release_asset(data, PINNED_VERSION)
+        if asset["digest"] != EXPECTED_DIGEST:
+            raise ValueError(f"内核资产摘要漂移：配置 {EXPECTED_DIGEST}，上游 {asset['digest']}")
+        return _prepare_kernel(archive, EXPECTED_DIGEST, kernel_bin, asset=asset, execute=execute)
+    except Exception as exc:
+        error(f"  内核准备失败: {exc}")
         sys.exit(1)
     finally:
         group_end()
@@ -528,36 +431,29 @@ def _set_config_field(text, key, value):
 
 def _smoke_convert(kernel_bin=None):
     kernel_bin = kernel_bin or KERNEL_BIN
-    src = KERNEL_CACHE_DIR / "smoke-input.txt"
-    dst = KERNEL_CACHE_DIR / "smoke-output.mrs"
-    with contextlib.suppress(FileNotFoundError):
-        dst.unlink()
-    src.write_text("smoke-test.com\nexample.org\n", encoding="utf-8")
-    produced = False
     try:
-        subprocess.run(
-            [kernel_bin, "convert-ruleset", "domain", "text", str(src), str(dst)],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        produced = dst.exists() and dst.stat().st_size > 0
-        if produced:
-            mrs_format.validate_mrs(dst, "domain")
+        KERNEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="smoke-", dir=KERNEL_CACHE_DIR) as directory:
+            for behavior, rules in (
+                ("domain", "smoke-test.com\n+.example.org\n"),
+                ("ipcidr", "1.1.1.0/24\n172.16.0.0/12\n2001:db8::/32\n"),
+            ):
+                src = Path(directory) / f"{behavior}.txt"
+                dst = src.with_suffix(".mrs")
+                src.write_text(rules, encoding="utf-8")
+                subprocess.run(
+                    [kernel_bin, "convert-ruleset", behavior, "text", str(src), str(dst)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                mrs_format.verify_product_pair(src, dst, behavior)
     except subprocess.CalledProcessError as e:
         error(f"  内核冒烟转换失败: {(e.stderr or '').strip()}")
         sys.exit(1)
-    except (UnicodeError, mrs_format.MrsFormatError) as e:
+    except (OSError, UnicodeError, subprocess.TimeoutExpired, mrs_format.MrsFormatError) as e:
         error(f"  内核冒烟转换输出校验失败: {e}")
-        sys.exit(1)
-    finally:
-        for path in (src, dst):
-            if path.exists():
-                path.unlink()
-
-    if not produced:
-        error("  内核冒烟转换未产出有效文件")
         sys.exit(1)
 
 
@@ -581,70 +477,28 @@ def bump_config():
     text = cfg_path.read_text(encoding="utf-8")
     cfg_mode = stat.S_IMODE(cfg_path.stat().st_mode)
 
-    KERNEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    candidates = {}
-    hashes = {}
-    selected = {}
-    for arch in SUPPORTED_KERNEL_ARCHES:
-        asset = select_kernel_asset(data["assets"], tag, arch)
-        if not asset:
-            error(f"  未找到期望资产 {expected_kernel_asset_name(tag, arch)}，拒绝改用启发式挑选")
-            sys.exit(1)
-        if not asset["digest"]:
-            error(f"  {arch} 资产未提供 digest，无法锚定压缩流完整性，拒绝继续")
-            sys.exit(1)
-        selected[arch] = asset
-
-    for arch in SUPPORTED_KERNEL_ARCHES:
-        asset = selected[arch]
-        info(f"  下载并校验 {tag} ({arch}) ...")
-        candidate = KERNEL_CACHE_DIR / f"mihomo-{arch}"
-        _download_kernel(asset["url"], expected_digest=asset["digest"], output_path=candidate)
-        try:
-            hashes[arch] = verify_kernel_file(candidate, "", require_sha=False, expected_arch=arch)
-        except ValueError as e:
-            error(f"  {arch} 内核结构校验失败: {e}")
-            sys.exit(1)
-        candidates[arch] = candidate
-
-    # 同 tag 仍重算双架构哈希：完全匹配才 no-op，空值可补全，非空漂移必须人工确认。
-    pinned_hashes = {
-        "amd64": (_config_pin_value(text, "kernel_sha256") or "").lower(),
-        "arm64": (_config_pin_value(text, "kernel_sha256_arm64") or "").lower(),
-    }
-    if _config_pin_value(text, "pinned_version") == tag:
-        # 同 tag 下非空哈希与重算值不一致，说明 tag 内容被替换或配置被篡改；
-        # 直接改写会把错误哈希静默“修复”成可发布状态，因此在写盘前失败。
-        for arch, key in (("amd64", "kernel_sha256"), ("arm64", "kernel_sha256_arm64")):
-            pinned = pinned_hashes[arch]
-            if pinned and pinned != hashes[arch]:
-                message = (
-                    f"  config.yaml 中 {key} 与 {tag} 的 {arch} 资产重算哈希不一致"
-                    f"（config {pinned}，实测 {hashes[arch]}），拒绝写入"
-                )
-                error(message)
-                gh_error(message)
-                sys.exit(1)
-        if pinned_hashes["amd64"] == hashes["amd64"] and pinned_hashes["arm64"] == hashes["arm64"]:
-            info(f"  已是最新正式版 {tag} 且双架构哈希一致，无需更新")
+    try:
+        asset = _release_asset(data, tag)
+        digest = asset["digest"]
+        same_tag = _config_pin_value(text, "pinned_version") == tag
+        pinned_digest = _config_pin_value(text, "kernel_asset_digest")
+        if same_tag and pinned_digest and pinned_digest != digest:
+            raise ValueError(f"同 tag 资产摘要漂移：配置 {pinned_digest}，上游 {digest}，拒绝写入")
+        kernel_bin, archive = _kernel_cache_paths(digest)
+        execute = not (same_tag and pinned_digest == digest)
+        _prepare_kernel(archive, digest, kernel_bin, asset=asset, execute=execute)
+        if not execute:
+            info(f"  已是最新正式版 {tag} 且资产完整，无需更新")
             return
-
-    current_arch = current_kernel_arch()
-    candidate = candidates.get(current_arch)
-    if candidate is None:
-        error(f"  当前架构 {current_arch!r} 无可执行内核，拒绝写入配置")
+        _smoke_convert(str(kernel_bin))
+    except (OSError, EOFError, ValueError) as exc:
+        gh_error(f"内核钉扎更新失败: {exc}")
         sys.exit(1)
-    ver_out = _verify_kernel(candidate)
-    if not ver_out or "Mihomo" not in ver_out:
-        error("  内核无法运行，拒绝写入配置")
-        sys.exit(1)
-    _smoke_convert(candidate)
 
     text = _set_config_field(text, "pinned_version", tag)
-    text = _set_config_field(text, "kernel_sha256", hashes["amd64"])
-    text = _set_config_field(text, "kernel_sha256_arm64", hashes["arm64"])
+    text = _set_config_field(text, "kernel_asset_digest", digest)
     _atomic_write_text(cfg_path, text, mode=cfg_mode)
-    info(f"  已更新 config.yaml: {tag} (amd64 {hashes['amd64'][:12]}..., arm64 {hashes['arm64'][:12]}...)")
+    info(f"  已更新 config.yaml: {tag} ({digest})")
 
     output_file = os.environ.get("GITHUB_OUTPUT")
     if output_file:
@@ -666,16 +520,11 @@ def main():
     ensure_config_usable()
 
     if "--print-kernel-hash" in sys.argv:
-        get_latest_mihomo(skip_hash_check=True)
-        print(file_sha256(KERNEL_BIN))
+        print(get_latest_mihomo(execute=False))
         return
 
     if "--verify-current-kernel" in sys.argv:
-        get_latest_mihomo()
-        ver_out = _verify_kernel()
-        if not ver_out or "Mihomo" not in ver_out:
-            error("  当前架构内核版本校验失败")
-            sys.exit(1)
+        get_latest_mihomo(force_download="--force-download" in sys.argv)
         _smoke_convert()
         return
 

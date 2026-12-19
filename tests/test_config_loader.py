@@ -42,8 +42,7 @@ class TestLoadConfig:
         assert cfg["paths"]["mrs_output_dir"] == "merged-rules-mrs"
         assert cfg["behavior"]["conflict_policy"] == "warn"
         assert cfg["behavior"]["unrecognized_warn_ratio"] == 0.10
-        assert cfg["mihomo"]["kernel_sha256"] == ""
-        assert cfg["mihomo"]["kernel_sha256_arm64"] == ""
+        assert cfg["mihomo"]["kernel_asset_digest"] == ""
         assert cfg["merges"] == []
 
     def test_result_is_cached(self, work_dir, monkeypatch):
@@ -85,13 +84,12 @@ class TestLoadConfig:
             + (
                 "mihomo:\n"
                 '  pinned_version: "v1.19.32-rc1"\n'
-                f'  kernel_sha256: "{"a" * 64}"\n'
-                f'  kernel_sha256_arm64: "{"b" * 64}"\n'
+                f'  kernel_asset_digest: "sha256:{"a" * 64}"\n'
             ),
         )
         cfg = config_loader.load_config()
         assert cfg["mihomo"]["pinned_version"] == "v1.19.32-rc1"
-        assert cfg["mihomo"]["kernel_sha256"] == "a" * 64
+        assert cfg["mihomo"]["kernel_asset_digest"] == "sha256:" + "a" * 64
 
     @pytest.mark.parametrize(
         "repo_api",
@@ -548,8 +546,9 @@ class TestValidationMatrix:
             "    filename: a.txt\n    inputs: [123]\n",
             BASE + "merges:\n  - strategy: block\n    type: classical\n    owner: o\n"
             "    filename: a.txt\n    inputs: ['block/domain/o/x.txt']\n",
-            BASE + 'mihomo:\n  kernel_sha256: "00"\n',
-            BASE + 'mihomo:\n  kernel_sha256_arm64: "zz"\n',
+            BASE + 'mihomo:\n  kernel_asset_digest: "sha256:00"\n',
+            BASE + f'mihomo:\n  kernel_asset_digest: "sha256:{"A" * 64}"\n',
+            BASE + f'mihomo:\n  kernel_asset_digest: "{"a" * 64}"\n',
             BASE + 'mihomo:\n  pinned_version: "../v1"\n',
         ],
     )

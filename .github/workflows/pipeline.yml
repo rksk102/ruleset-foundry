@@ -70,24 +70,21 @@ jobs:
           python - <<'PY' >> "$GITHUB_OUTPUT"
           import hashlib
           from config_loader import get
+          from convert_mrs import _kernel_cache_paths
 
           raw = "|".join(
               str(get("mihomo", key, default=""))
-              for key in ("pinned_version", "kernel_sha256", "kernel_sha256_arm64")
+              for key in ("pinned_version", "kernel_asset_digest")
           )
           print("key=" + hashlib.sha256(raw.encode("utf-8")).hexdigest())
-          print("path=" + get("mihomo", "kernel_cache_path", default=".cache/mihomo-kernel"))
+          print("path=" + str(_kernel_cache_paths(get("mihomo", "kernel_asset_digest"))[1]))
           PY
       - name: 缓存 Mihomo 内核（恢复）
         id: kernel-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ steps.kernel-key.outputs.path }}
-          key: mihomo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.kernel-key.outputs.key }}
-          restore-keys: |
-            mihomo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.kernel-key.outputs.key }}-
-            mihomo-${{ runner.os }}-${{ runner.arch }}-${{ steps.kernel-key.outputs.key }}
-            mihomo-v2-${{ runner.os }}-${{ runner.arch }}-
+          key: mihomo-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.kernel-key.outputs.key }}
       - name: 转换规则集
         id: convert
         env:
@@ -98,7 +95,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ steps.kernel-key.outputs.path }}
-          key: mihomo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.kernel-key.outputs.key }}
+          key: mihomo-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.kernel-key.outputs.key }}
       - name: 检查同代制品集合与内容
         run: python scripts/release_handler.py --verify-only --require-baseline
       - name: 记录成功构建代次

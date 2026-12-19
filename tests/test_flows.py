@@ -1,6 +1,7 @@
 """进程内驱动 main() 与 convert_mrs.main()：补上编排路径的覆盖。"""
 
 import base64
+import gzip
 import hashlib
 import os
 import subprocess
@@ -296,17 +297,27 @@ class TestMainFlow:
 
 class TestConvertMrsFlow:
     def test_print_kernel_hash_prints_the_file_digest(self, monkeypatch, work_dir, capsys):
-        kernel = work_dir / "mihomo"
-        kernel.write_bytes(b"FAKE-ELF-BODY")
-        monkeypatch.setattr(convert_mrs, "KERNEL_BIN", str(kernel))
+        binary = bytearray(20)
+        binary[:4] = b"\x7fELF"
+        binary[18:20] = b"\x3e\x00"
+        compressed = gzip.compress(binary, mtime=0)
+        digest = "sha256:" + hashlib.sha256(compressed).hexdigest()
+        monkeypatch.setattr(convert_mrs, "KERNEL_CACHE_DIR", work_dir)
+        monkeypatch.setattr(convert_mrs, "EXPECTED_DIGEST", digest)
+        monkeypatch.setattr(convert_mrs, "PINNED_VERSION", "v1.2.3")
+        monkeypatch.setattr(convert_mrs, "KERNEL_BIN", str(work_dir / "unused"))
+        kernel, archive = convert_mrs._kernel_cache_paths(digest)
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(compressed)
         monkeypatch.setattr(convert_mrs, "ensure_kernel_platform", lambda: None)
-        monkeypatch.setattr(convert_mrs, "get_latest_mihomo", lambda skip_hash_check=False: None)
         monkeypatch.setattr(convert_mrs.sys, "argv", ["convert_mrs.py", "--print-kernel-hash"])
+        monkeypatch.setattr(convert_mrs, "_verify_kernel", lambda *a: pytest.fail("哈希查询不得执行 ELF"))
 
         convert_mrs.main()
 
         printed = capsys.readouterr().out.strip().splitlines()[-1]
-        assert printed == hashlib.sha256(b"FAKE-ELF-BODY").hexdigest()
+        assert printed == hashlib.sha256(binary).hexdigest()
+        assert not kernel.exists()
 
     def test_conversion_failure_exits_nonzero(self, monkeypatch, work_dir):
         product = work_dir / "merged-rules" / "block" / "domain" / "Owner" / "ads.txt"
