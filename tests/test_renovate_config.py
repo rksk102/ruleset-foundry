@@ -49,10 +49,13 @@ class TestAutomergePolicy:
         assert RENOVATE["automergeType"] == "pr"
         assert RENOVATE["automergeStrategy"] == "merge-commit"
         assert RENOVATE["rebaseWhen"] == "behind-base-branch"
-        assert {r["groupName"] for r in RENOVATE["packageRules"] if r.get("automerge")} == {
+        automerge_rules = [r for r in RENOVATE["packageRules"] if r.get("automerge")]
+        assert {r.get("groupName") for r in automerge_rules} == {
             "python-dependencies", "python-dependencies-major", "github-actions",
             "github-actions-major", "mihomo-kernel",
         }
+        # 无 manager/datasource 限定的兜底 automerge 规则会扩大到未授权依赖，必须拒绝。
+        assert all(r.get("matchManagers") or r.get("matchDatasources") for r in automerge_rules)
 
     def test_updates_keep_dashboard_without_approval_gate(self):
         dashboard = RENOVATE["dependencyDashboard"]
@@ -62,8 +65,12 @@ class TestAutomergePolicy:
 
     def test_vulnerability_updates_are_enabled_for_manual_merge(self):
         assert RENOVATE["vulnerabilityAlerts"] == {"enabled": True, "automerge": False}
-        ordinary_rules = [r for r in RENOVATE["packageRules"] if r.get("automerge") and "matchManagers" in r]
+        ordinary_rules = [
+            r for r in RENOVATE["packageRules"]
+            if r.get("automerge") and "custom.mihomo" not in r.get("matchDatasources", [])
+        ]
         assert len(ordinary_rules) == 4
+        assert all(r.get("matchManagers") for r in ordinary_rules)
         assert all(r["matchJsonata"] == ["$not(isVulnerabilityAlert = true)"] for r in ordinary_rules)
 
     def test_lock_file_maintenance_disabled(self):

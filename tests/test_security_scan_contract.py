@@ -70,6 +70,7 @@ def test_kernel_integrity_scan_preserves_alert_recovery(work_dir, result, existi
     assert alert["permissions"] == {"issues": "write"}
     assert workflow["concurrency"] == {"group": "security-scan", "cancel-in-progress": False}
     assert integrity["steps"][-1]["run"] == "python scripts/convert_mrs.py --verify-current-kernel --force-download"
+    assert alert["steps"][0]["env"]["RESULT"] == "${{ needs.kernel-integrity.result }}"
     gh = work_dir / "gh"
     gh.write_text(
         '#!/bin/bash\n'
