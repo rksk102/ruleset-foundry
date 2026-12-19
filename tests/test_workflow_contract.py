@@ -1,4 +1,3 @@
-import io
 import json
 import os
 import re
@@ -134,11 +133,8 @@ def test_notify_requires_release_success():
         ("pipeline.yml", {"R_RELEASE": "skipped"}, ["issue list"]),
         ("pipeline.yml", {"R_BUILD": "failure"},
          ["issue list", "api repos/owner/repo/actions/runs/1/jobs", "issue comment"]),
-        ("kernel-bump.yml", {"CHANGED": "false"}, ["issue list", "issue close"]),
-        ("kernel-bump.yml", {"CHANGED": "true", "R_VALIDATE_AMD64": "failure"},
-         ["issue list", "api repos/owner/repo/actions/runs/1/jobs", "issue comment"]),
     ],
-    ids=["release-recovery", "skip-release", "build-failure", "kernel-no-change", "amd64-failure"],
+    ids=["release-recovery", "skip-release", "build-failure"],
 )
 def test_notification_requests_failed_steps_only_when_reporting_failure(
     work_dir, workflow_name, states, expected_calls,
@@ -169,30 +165,6 @@ def test_write_jobs_gate_on_default_branch():
     workflow = load_workflow("pipeline.yml")
     assert workflow["jobs"]["publish"]["if"] == DEFAULT_BRANCH_GATE
     assert workflow["jobs"]["notify-on-failure"]["if"] == f"always() && {DEFAULT_BRANCH_GATE}"
-
-
-def test_kernel_write_and_notify_gate_on_default_branch():
-    workflow = load_workflow("kernel-bump.yml")
-    commit_if = workflow["jobs"]["commit"]["if"]
-    provider_gate = "vars.MIHOMO_UPDATE_PROVIDER != 'renovate'"
-    assert workflow["jobs"]["prepare"]["if"] == provider_gate
-    assert commit_if.startswith(
-        f"{provider_gate} && needs.prepare.outputs.changed == 'true' && needs.validate_amd64.result == 'success' && "
-    )
-    assert commit_if.endswith(DEFAULT_BRANCH_GATE)
-    assert workflow["jobs"]["notify-on-failure"]["if"] == f"always() && {provider_gate} && {DEFAULT_BRANCH_GATE}"
-
-
-def test_kernel_bump_commit_prepares_python_environment():
-    job = load_workflow("kernel-bump.yml")["jobs"]["commit"]
-    steps = job["steps"]
-    setup_index = next(
-        index for index, step in enumerate(steps) if step.get("uses") == "./.github/actions/setup-python-env"
-    )
-    apply_index = next(
-        index for index, step in enumerate(steps) if "kernel_pin.py --apply" in step.get("run", "")
-    )
-    assert setup_index < apply_index
 
 
 def test_ci_push_only_on_main():
@@ -447,10 +419,6 @@ def _init_git_repo(path):
     _git(path, "config", "user.email", "test@example.com")
 
 
-def _dependency_policy():
-    return yaml.safe_load((REPO / ".github" / "dependency-merge.yml").read_text(encoding="utf-8"))
-
-
 def test_ci_analysis_jobs_are_in_the_same_run_as_merge_checks():
     jobs = load_workflow("ci.yml")["jobs"]
     assert {name for name in jobs if name.startswith("codeql-")} == {"codeql-actions", "codeql-python"}
@@ -465,77 +433,6 @@ def test_ci_analysis_jobs_are_in_the_same_run_as_merge_checks():
         assert sum("github/codeql-action/init@" in step for step in steps) == 1
         assert sum("github/codeql-action/analyze@" in step for step in steps) == 1
         assert all("@" in step and len(step.rsplit("@", 1)[1]) == 40 for step in steps if "codeql-action" in step)
-
-
-def test_dependency_merge_serializes_writes_per_resolved_pr():
-    workflow = load_workflow("dependency-merge.yml")
-    assert "concurrency" not in workflow
-    assert workflow["jobs"]["merge"]["concurrency"] == {
-        "group": "dependency-merge-${{ needs.prepare.outputs.pr_number }}",
-        "cancel-in-progress": False,
-    }
-    assert workflow["jobs"]["merge"]["needs"] == "prepare"
-    assert workflow["jobs"]["notify-on-failure"]["needs"] == ["prepare", "merge"]
-    prepare = workflow["jobs"]["prepare"]
-    assert prepare["permissions"] == {"pull-requests": "read"}
-    assert prepare["outputs"]["pr_number"] == "${{ steps.target.outputs.pr_number }}"
-    script = prepare["steps"][0]["run"]
-    assert "--head \"$HEAD_BRANCH\"" in script
-    assert ".headRefOid == env.HEAD_SHA" in script
-    assert workflow["jobs"]["merge"]["steps"][-1]["env"]["PR_NUMBER"] == "${{ needs.prepare.outputs.pr_number }}"
-    alert_env = workflow["jobs"]["notify-on-failure"]["steps"][0]["env"]
-    assert alert_env["PR_NUMBER"] == "${{ needs.prepare.outputs.pr_number }}"
-
-
-def test_dependency_merge_target_resolution_fails_closed(work_dir):
-    step = load_workflow("dependency-merge.yml")["jobs"]["prepare"]["steps"][0]
-    gh = work_dir / "gh"
-    gh.write_text(
-        '#!/usr/bin/env bash\n'
-        'if [[ "${@: -1}" == *length ]]; then printf "1\\n"; else printf "40\\n"; fi\n',
-        encoding="utf-8",
-    )
-    gh.chmod(0o755)
-    env = {
-        **os.environ,
-        "PATH": f"{work_dir}{os.pathsep}{os.environ['PATH']}",
-        "EVENT_NAME": "workflow_run",
-        "GH_TOKEN": "token",
-        "GH_REPO": "owner/repo",
-        "PR_NUMBER": "",
-        "HEAD_BRANCH": "automation/release-state",
-        "HEAD_SHA": "a" * 40,
-        "GITHUB_OUTPUT": str(work_dir / "output"),
-    }
-    result = subprocess.run(["bash", "-c", step["run"]], cwd=work_dir, capture_output=True, text=True, env=env)
-    assert result.returncode == 0, result.stderr
-    assert (work_dir / "output").read_text().strip() == "pr_number=40"
-
-    env["HEAD_SHA"] = "b" * 40
-    gh.write_text(
-        '#!/usr/bin/env bash\n'
-        'if [[ "${@: -1}" == *length ]]; then printf "0\\n"; else printf "null\\n"; fi\n',
-        encoding="utf-8",
-    )
-    result = subprocess.run(["bash", "-c", step["run"]], cwd=work_dir, capture_output=True, text=True, env=env)
-    assert result.returncode == 1
-    assert "找到 0 个候选" in result.stdout
-
-
-def test_dependency_merge_covers_every_dependabot_group_including_major_updates():
-    allowed = set(_dependency_policy()["allowed_groups"])
-    config = yaml.safe_load((REPO / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
-    groups = set()
-    for entry in config["updates"]:
-        groups.update((entry.get("groups") or {}).keys())
-    assert groups
-    assert allowed == groups
-
-
-def test_dependency_merge_required_checks_cover_all_ci_jobs():
-    workflow = load_workflow("ci.yml")
-    expected = {job.get("name", job_name) for job_name, job in workflow["jobs"].items()}
-    assert set(_dependency_policy()["required_checks"]) == expected
 
 
 @pytest.mark.parametrize(
@@ -594,237 +491,6 @@ def test_ci_complete_requires_successful_current_attempt(work_dir, problem):
         },
     )
     assert (result.returncode == 0) == (problem is None), result.stdout + result.stderr
-
-
-def test_dependency_merge_checks_are_all_required_ci_jobs():
-    optional = _dependency_policy().get("optional_checks")
-    assert optional is None
-
-
-def test_dependency_merge_app_permissions_match_registration_manifest():
-    workflow = load_workflow("dependency-merge.yml")
-    token_step = next(step for step in workflow["jobs"]["merge"]["steps"] if step.get("id") == "app-token")
-    action, sha = token_step["uses"].split("@", 1)
-    assert action == "actions/create-github-app-token"
-    assert re.fullmatch(r"[0-9a-f]{40}", sha)
-
-    token_permissions = {
-        key.removeprefix("permission-").replace("_", "-"): value
-        for key, value in token_step["with"].items()
-        if key.startswith("permission-")
-    }
-    registration = json.loads((REPO / ".github" / "dependency-merge-app.json").read_text(encoding="utf-8"))
-    manifest_permissions = registration["default_permissions"]
-    assert manifest_permissions["metadata"] == "read"
-    normalized_manifest_permissions = {
-        key.replace("_", "-"): value for key, value in manifest_permissions.items() if key != "metadata"
-    }
-    assert token_permissions == normalized_manifest_permissions
-    assert set(token_permissions) == {"contents", "pull-requests", "checks", "actions"}
-    assert registration["public"] is False
-    assert registration["default_events"] == []
-    assert registration["redirect_url"] == "https://github.com/rksk102/ruleset-foundry"
-
-
-def test_dependency_merge_has_single_writer_and_main_only_execution():
-    assert not (REPO / ".github" / "workflows" / "dependabot-auto-merge.yml").exists()
-    workflow = load_workflow("dependency-merge.yml")
-    events = workflow[True]
-    assert set(events) == {"workflow_run", "workflow_dispatch"}
-    assert "schedule" not in events
-    assert "schedule" not in workflow["jobs"]["merge"]
-    assert events["workflow_run"]["workflows"] == ["CI"]
-    assert events["workflow_dispatch"]["inputs"]["dry_run"]["default"] is True
-    assert "concurrency" not in workflow
-    merge_group = workflow["jobs"]["merge"]["concurrency"]["group"]
-    assert merge_group == "dependency-merge-${{ needs.prepare.outputs.pr_number }}"
-
-    checkout = workflow["jobs"]["merge"]["steps"][0]
-    assert checkout["with"] == {"ref": "main", "persist-credentials": False}
-    run = workflow["jobs"]["merge"]["steps"][-1]["run"]
-    assert "gh pr merge" not in run
-    assert "--admin" not in run
-
-
-def test_dependency_merge_only_subscribes_to_allowed_dependabot_groups_and_automation_prs():
-    workflow = load_workflow("dependency-merge.yml")
-    trigger = workflow[True]["workflow_run"]
-    assert trigger["types"] == ["completed"]
-    allowed_groups = _dependency_policy()["allowed_groups"]
-    assert set(trigger["branches"]) == {
-        pattern
-        for group in allowed_groups
-        for pattern in (f"dependabot/**/{group}", f"dependabot/**/{group}-[0-9a-f]+")
-    } | {policy["head_branch"] for policy in _dependency_policy()["automation_prs"]}
-    prepare_if = workflow["jobs"]["prepare"]["if"]
-    assert "github.event.workflow_run.head_repository.full_name == github.repository" in prepare_if
-    assert "github.event.workflow_run.actor.login == 'dependabot[bot]'" in prepare_if
-    assert "github.event.workflow_run.actor.login == 'ruleset-deps-merger[bot]'" in prepare_if
-    merge_if = workflow["jobs"]["merge"]["if"]
-    assert "success()" in merge_if
-    assert "needs.prepare.outputs.pr_number" in merge_if
-    assert workflow["name"] == "ruleset-deps-merger"
-    assert next(
-        step for step in workflow["jobs"]["merge"]["steps"] if step.get("id") == "app-token"
-    )["name"] == "生成 ruleset-deps-merger 安装令牌"
-
-
-def _run_dependency_merge_step(
-    work_dir,
-    pr_number,
-    head_branch,
-    head_sha="a" * 40,
-    event_name="workflow_run",
-    dry_run="true",
-):
-    script = load_workflow("dependency-merge.yml")["jobs"]["merge"]["steps"][-1]["run"]
-    script = script.replace("${{ github.event_name }}", event_name)
-    bin_dir = work_dir / "bin"
-    bin_dir.mkdir()
-    log = work_dir / "uv.log"
-    stub = bin_dir / "uv"
-    stub.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*" > "$UV_LOG"\n', encoding="utf-8")
-    stub.chmod(0o755)
-    result = subprocess.run(
-        ["bash", "-c", script],
-        capture_output=True,
-        text=True,
-        env={
-            **os.environ,
-            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-            "UV_LOG": str(log),
-            "GH_TOKEN": "token",
-            "PR_NUMBER": pr_number,
-            "HEAD_BRANCH": head_branch,
-            "HEAD_SHA": head_sha,
-            "DRY_RUN": dry_run,
-        },
-    )
-    return result, log.read_text(encoding="utf-8") if log.exists() else ""
-
-
-@pytest.mark.parametrize(
-    ("pr_number", "head_branch"),
-    [
-        ("40", "dependabot/uv/python-dependencies"),
-        ("40", ""),
-    ],
-)
-def test_dependency_merge_step_requires_resolved_pr_number(work_dir, pr_number, head_branch):
-    result, log = _run_dependency_merge_step(work_dir, pr_number, head_branch)
-    assert result.returncode == 0, result.stderr
-    assert f"--pr-number {pr_number}" in log
-    assert "--head-branch" not in log
-
-
-def test_dependency_merge_step_rejects_empty_pr_number(work_dir):
-    result, log = _run_dependency_merge_step(work_dir, "", "dependabot/uv/python-dependencies")
-    assert result.returncode == 1
-    assert log == ""
-    assert "prepare 未输出有效 PR 编号" in result.stdout
-
-
-def test_dependency_merge_step_omits_empty_head_sha(work_dir):
-    result, log = _run_dependency_merge_step(work_dir, "40", "", head_sha="", event_name="workflow_dispatch")
-    assert result.returncode == 0, result.stderr
-    assert "--pr-number 40" in log
-    assert "--head-sha" not in log
-
-
-def test_dependency_merge_step_rejects_missing_pr_locator(work_dir):
-    result, log = _run_dependency_merge_step(work_dir, "", "")
-    assert result.returncode == 1
-    assert log == ""
-    assert "prepare 未输出有效 PR 编号" in result.stdout
-
-
-def test_dependency_merge_step_rejects_workflow_run_empty_head_sha(work_dir):
-    result, log = _run_dependency_merge_step(work_dir, "40", "dependabot/uv/python-dependencies", head_sha="")
-    assert result.returncode == 1
-    assert log == ""
-    assert "workflow_run.head_sha 为空" in result.stdout
-
-
-def test_dependency_merge_manual_single_pr_has_no_retry(work_dir):
-    result, log = _run_dependency_merge_step(work_dir, "40", "", event_name="workflow_dispatch", head_sha="")
-    assert result.returncode == 0, result.stderr
-    assert "--pr-number 40" in log
-    assert "--wait-attempts" not in log
-    assert "--wait-budget" not in log
-
-
-def test_dependency_merge_workflow_has_no_reconciliation_or_polling():
-    workflow = load_workflow("dependency-merge.yml")
-    dispatch = workflow[True]["workflow_dispatch"]["inputs"]
-    assert set(dispatch) == {"pr_number", "head_sha", "dry_run"}
-    step = workflow["jobs"]["merge"]["steps"][-1]
-    assert "RECONCILE" not in step["env"]
-    assert "--reconcile" not in step["run"]
-    assert "while " not in step["run"]
-    assert "until " not in step["run"]
-
-
-def test_dependency_merge_failure_notification_reuses_open_alert(work_dir):
-    workflow = load_workflow("dependency-merge.yml")
-    notify = workflow["jobs"]["notify-on-failure"]
-    assert notify["needs"] == ["prepare", "merge"]
-    notify_if = notify["if"].replace("\n", " ")
-    assert notify_if == (
-        "always() && (github.event_name == 'workflow_run' || inputs.dry_run == false) && "
-        "(needs.prepare.result == 'failure' || needs.merge.result == 'failure')"
-    )
-    assert notify["permissions"] == {"issues": "write"}
-    assert workflow["jobs"]["merge"]["steps"][-1]["env"]["DRY_RUN"] == (
-        "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}"
-    )
-    assert workflow["jobs"]["merge"]["steps"][-1]["env"]["HEAD_SHA"] == (
-        "${{ github.event.workflow_run.head_sha || inputs.head_sha }}"
-    )
-    step = notify["steps"][0]
-    gh = work_dir / "gh"
-    gh.write_text(
-        '#!/usr/bin/env bash\nprintf "%s %s\\n" "$1" "$2" >> gh-calls.txt\n'
-        'if [[ "$1 $2" == "issue list" ]]; then printf "42\\n"; fi\n',
-        encoding="utf-8",
-    )
-    gh.chmod(0o755)
-    result = subprocess.run(
-        ["bash", "-c", step["run"]], cwd=work_dir, capture_output=True, text=True,
-        env={
-            **os.environ, "PATH": f"{work_dir}{os.pathsep}{os.environ['PATH']}",
-            "GH_TOKEN": "token", "GH_REPO": "owner/repo", "PR_NUMBER": "40", "HEAD_SHA": "a" * 40,
-            "RUN_URL": "https://example.test/run/1",
-        },
-    )
-    assert result.returncode == 0, result.stderr
-    assert (work_dir / "gh-calls.txt").read_text().splitlines() == ["issue list", "issue comment"]
-
-
-def test_dependency_merge_failure_alert_records_missing_target_without_guessing(work_dir):
-    step = load_workflow("dependency-merge.yml")["jobs"]["notify-on-failure"]["steps"][0]
-    gh = work_dir / "gh"
-    gh.write_text(
-        '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> gh-calls.txt\n'
-        'if [ "$1 $2" = "issue create" ]; then printf "%s\\n" "$6" >> gh-body.txt; fi\n',
-        encoding="utf-8",
-    )
-    gh.chmod(0o755)
-    result = subprocess.run(
-        ["bash", "-c", step["run"]], cwd=work_dir, capture_output=True, text=True,
-        env={
-            **os.environ, "PATH": f"{work_dir}{os.pathsep}{os.environ['PATH']}",
-            "GH_TOKEN": "token", "GH_REPO": "owner/repo", "PR_NUMBER": "", "HEAD_SHA": "",
-            "RUN_URL": "https://example.test/run/1",
-        },
-    )
-
-    assert result.returncode == 0, result.stderr
-    calls = (work_dir / "gh-calls.txt").read_text(encoding="utf-8").splitlines()
-    assert calls[0].startswith("issue list --state open")
-    assert calls[1].startswith("issue create --title ")
-    body = (work_dir / "gh-body.txt").read_text(encoding="utf-8")
-    assert "PR: 未知" in body
-    assert "HEAD: 未知" in body
 
 
 def test_ci_generated_artifact_gate_derives_paths_from_config():
@@ -1361,20 +1027,13 @@ def test_publish_workflow_has_no_pr_gate_or_pr_write_permissions():
     assert all(step.get("id") != "app-token" for step in job["steps"])
 
 
-def test_publish_runs_serialize_latest_writes_across_publish_workflows():
-    for name in ("pipeline.yml", "kernel-bump.yml"):
-        workflow = load_workflow(name)
-        assert workflow["concurrency"] == {
-            "group": "default-branch-write",
-            "cancel-in-progress": False,
-        }
-        for job_id, job in workflow["jobs"].items():
-            if name == "kernel-bump.yml" and job_id == "notify-on-failure":
-                assert job["concurrency"] == {
-                    "group": "mihomo-integrity-alert", "cancel-in-progress": False,
-                }
-            else:
-                assert "concurrency" not in job
+def test_publish_runs_serialize_latest_writes():
+    workflow = load_workflow("pipeline.yml")
+    assert workflow["concurrency"] == {
+        "group": "default-branch-write",
+        "cancel-in-progress": False,
+    }
+    assert all("concurrency" not in job for job in workflow["jobs"].values())
 
 
 def test_release_repair_stamps_generation_before_writing_latest(work_dir):
@@ -1462,27 +1121,6 @@ def test_publish_artifacts_writes_readme_and_rules_to_the_same_local_git_ref(gen
     assert "products.manifest" not in _git(origin, "ls-tree", "-r", "--name-only", "artifacts")
 
 
-def test_kernel_updates_use_an_app_backed_pr_with_an_open_pr_guard():
-    workflow = load_workflow("kernel-bump.yml")
-    job = workflow["jobs"]["commit"]
-    step = _step(job, "提交并推送")
-    token = next(step for step in job["steps"] if step.get("id") == "app-token")
-    assert token["with"]["permission-contents"] == "write"
-    assert token["with"]["permission-pull-requests"] == "write"
-    assert step["env"]["GH_TOKEN"] == "${{ steps.app-token.outputs.token }}"
-    assert "python scripts/automation_pr.py" in step["run"]
-    assert "--publish" in step["run"]
-    assert "--head-branch automation/mihomo-kernel" in step["run"]
-    assert "--path config.yaml" in step["run"]
-    assert "git push" not in step["run"]
-    prepare = workflow["jobs"]["prepare"]
-    guard = _step(prepare, "检查待合并内核升级 PR")
-    assert "--check-only" in guard["run"] and "automation/mihomo-kernel" in guard["run"]
-    assert "prepare" in job["needs"]
-    assert prepare["steps"].index(guard) < prepare["steps"].index(_step(prepare, "检查并升级内核钉扎"))
-    assert guard["env"]["GH_TOKEN"] == "${{ github.token }}"
-
-
 def test_publish_force_push_uses_current_guard_lease():
     job = load_workflow("pipeline.yml")["jobs"]["publish"]
     script = _step(job, "发布规则产物到 artifacts 分支")["run"]
@@ -1523,89 +1161,3 @@ def test_build_checks_the_complete_product_set_before_uploading():
     assert gate["run"] == "python scripts/release_handler.py --verify-only --require-baseline"
     for name in ("上传 rulesets 清单（供发布校验）", "上传 merged-rules 产物", "上传 merged-rules-mrs 产物"):
         assert steps.index(gate) < steps.index(_step(job, name))
-
-
-def test_kernel_bump_amd64_validation_rechecks_live_latest():
-    job = load_workflow("kernel-bump.yml")["jobs"]["validate_amd64"]
-    assert job["runs-on"] == "ubuntu-latest"
-    assert job["needs"] == "prepare"
-    assert job["if"] == "needs.prepare.outputs.changed == 'true'"
-
-    runs = "\n".join(str(step.get("run", "")) for step in job["steps"])
-    assert "kernel_pin.py --apply" in runs
-    assert '--tag "$TAG"' in runs
-    assert '--kernel-asset-digest "$KERNEL_ASSET_DIGEST"' in runs
-    assert "convert_mrs.py --verify-current-kernel --force-download" in runs
-
-    steps = job["steps"]
-    names = [step.get("name", "") for step in steps]
-    assert names.index("记录当前钉扎版本") < names.index("在干净检出中重建配置")
-    assert names.index("在干净检出中重建配置") < names.index("独立复核实时 latest 与版本单调性")
-
-    recheck = steps[names.index("独立复核实时 latest 与版本单调性")]
-    assert recheck["env"]["CANDIDATE_TAG"] == "${{ needs.prepare.outputs.tag }}"
-    assert recheck["env"]["CURRENT_TAG"] == "${{ steps.current.outputs.tag }}"
-    script = recheck["run"]
-    assert '"repo_api"' in script
-    assert "fetch_release(None)" in script
-    assert '"published_at"' in script
-    assert 'if latest.get("tag_name") != candidate:' in script
-    assert "if candidate_published < current_published:" in script
-    assert "::error::" in script
-    assert "sys.exit(1)" in script
-
-
-def test_amd64_records_previous_tag_when_old_digest_needs_backfill(work_dir):
-    metadata = {"pinned_version": "v1.0.0", "kernel_asset_digest": ""}
-    (work_dir / "config.yaml").write_text(yaml.safe_dump({"mihomo": metadata}), encoding="utf-8")
-    current = _step(load_workflow("kernel-bump.yml")["jobs"]["validate_amd64"], "记录当前钉扎版本")
-
-    result = _run_python_body(_heredoc_body(current["run"]), cwd=work_dir)
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.splitlines() == ["tag=v1.0.0"]
-
-
-@pytest.mark.parametrize("current", ["v1.0.0", "v2.0.0"])
-def test_amd64_uses_latest_response_for_candidate_publication_time(work_dir, monkeypatch, current):
-    metadata = {"pinned_version": "v2.0.0", "kernel_asset_digest": "sha256:" + "a" * 64}
-    (work_dir / "config.yaml").write_text(yaml.safe_dump({"mihomo": metadata}), encoding="utf-8")
-    requests = []
-
-    def fetch_release(request, timeout):
-        endpoint = request.full_url.rsplit("/", 1)[-1]
-        requests.append(endpoint)
-        release = {"tag_name": "v2.0.0", "published_at": "2026-11-02T00:00:00Z"}
-        if endpoint == "v1.0.0":
-            release = {"tag_name": endpoint, "published_at": "2026-11-01T00:00:00Z"}
-        return io.BytesIO(json.dumps(release).encode())
-
-    monkeypatch.chdir(work_dir)
-    monkeypatch.setenv("CURRENT_TAG", current)
-    monkeypatch.setenv("CANDIDATE_TAG", "v2.0.0")
-    monkeypatch.setattr("urllib.request.urlopen", fetch_release)
-    step = _step(load_workflow("kernel-bump.yml")["jobs"]["validate_amd64"], "独立复核实时 latest 与版本单调性")
-
-    exec(compile(_heredoc_body(step["run"]), ".github/workflows/kernel-bump.yml", "exec"), {})
-
-    assert requests == (["latest", current] if current == "v1.0.0" else ["latest"])
-
-
-def test_kernel_bump_commit_requires_amd64_validation():
-    workflow = load_workflow("kernel-bump.yml")
-    commit = workflow["jobs"]["commit"]
-    assert commit["needs"] == ["prepare", "validate_amd64"]
-    assert all(job["runs-on"] == "ubuntu-latest" for job in workflow["jobs"].values())
-    assert "needs.validate_amd64.result == 'success'" in commit["if"]
-    assert commit["if"].endswith(DEFAULT_BRANCH_GATE)
-
-
-def test_kernel_bump_notify_tracks_amd64_result():
-    workflow = load_workflow("kernel-bump.yml")
-    notify = workflow["jobs"]["notify-on-failure"]
-    assert notify["needs"] == ["prepare", "validate_amd64", "commit"]
-    step = notify["steps"][0]
-    assert step["env"]["R_VALIDATE_AMD64"] == "${{ needs.validate_amd64.result }}"
-    failed_gate, rest = step["run"].split("FAILED=1", 1)
-    assert "$R_VALIDATE_AMD64" in failed_gate
-    assert '[ "$R_VALIDATE_AMD64" != "success" ]' in rest
