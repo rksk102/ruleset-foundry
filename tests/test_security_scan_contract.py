@@ -54,6 +54,42 @@ def test_triggers_include_weekly_schedule_and_dispatch():
     assert "workflow_dispatch" in trigger
 
 
+@pytest.mark.parametrize(
+    ("result", "existing", "expected"),
+    [("success", "42", "issue close 42"), ("success", "", None),
+     ("failure", "42", "issue comment 42"), ("cancelled", "", "issue create")],
+)
+def test_kernel_integrity_handoff_preserves_alert_recovery(work_dir, result, existing, expected):
+    jobs = load_workflow()["jobs"]
+    integrity = jobs["kernel-integrity"]
+    alert = jobs["kernel-integrity-alert"]
+    assert "vars.MIHOMO_UPDATE_PROVIDER == 'renovate'" in integrity["if"]
+    assert alert["needs"] == "kernel-integrity"
+    assert "vars.MIHOMO_UPDATE_PROVIDER == 'renovate'" in alert["if"]
+    assert integrity["permissions"] == {"contents": "read"}
+    assert alert["permissions"] == {"issues": "write"}
+    legacy = yaml.safe_load((REPO / ".github/workflows/kernel-bump.yml").read_text(encoding="utf-8"))
+    assert alert["concurrency"] == legacy["jobs"]["notify-on-failure"]["concurrency"]
+    assert integrity["steps"][-1]["run"] == "python scripts/convert_mrs.py --verify-current-kernel --force-download"
+    gh = work_dir / "gh"
+    gh.write_text(
+        '#!/bin/bash\n'
+        'if [[ "$1 $2" == "issue list" ]]; then printf "%s\\n" "$EXISTING"; '
+        'else printf "%s\\n" "$*" > action.txt; fi\n', encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    completed = subprocess.run(
+        ["bash", "-c", alert["steps"][0]["run"]], cwd=work_dir, capture_output=True, text=True,
+        env={**os.environ, "RESULT": result, "EXISTING": existing, "RUN_URL": "https://example.test/run/1",
+             "PATH": f"{work_dir}{os.pathsep}{os.environ['PATH']}"},
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    action = work_dir / "action.txt"
+    if expected is None:
+        assert not action.exists()
+    else:
+        assert action.read_text().startswith(expected)
+
 
 def test_setup_uv_pins_exact_approved_version():
     action = yaml.safe_load(SETUP_PYTHON_ENV.read_text(encoding="utf-8"))

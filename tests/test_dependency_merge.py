@@ -43,6 +43,7 @@ CONFIG_DATA = {
         "禁止提交生成产物",
         "Analyze (actions)",
         "Analyze (python)",
+        "CI 完整性检查",
     ],
 }
 CONFIG = dm.parse_config(CONFIG_DATA)

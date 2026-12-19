@@ -1,0 +1,107 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    "docker:pinDigests"
+  ],
+  "enabledManagers": ["pep621", "github-actions", "custom.regex"],
+  "branchPrefix": "renovate/",
+  "timezone": "Asia/Shanghai",
+  "schedule": ["* 8-15 * * 1"],
+  "minimumReleaseAge": "7 days",
+  "internalChecksFilter": "strict",
+  "dependencyDashboard": {
+    "enabled": true
+  },
+  "dependencyDashboardApproval": true,
+  "automerge": false,
+  "automergeType": "pr",
+  "platformAutomerge": true,
+  "automergeStrategy": "merge-commit",
+  "rebaseWhen": "behind-base-branch",
+  "prConcurrentLimit": 5,
+  "prHourlyLimit": 0,
+  "vulnerabilityAlerts": {
+    "enabled": false
+  },
+  "lockFileMaintenance": {
+    "enabled": false
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^config\\.yaml$/"],
+      "matchStrings": [
+        "  repo_api: \"(?<registryUrl>https://[^\"\\r\\n]+/latest)\"\\r?\\n  pinned_version: \"(?<currentValue>v\\d+\\.\\d+\\.\\d+)\"\\r?\\n  kernel_asset_digest: \"(?<currentDigest>sha256:[a-f0-9]{64})\""
+      ],
+      "depNameTemplate": "MetaCubeX/mihomo",
+      "datasourceTemplate": "custom.mihomo",
+      "versioningTemplate": "regex:^v(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)$",
+      "autoReplaceStringTemplate": "  repo_api: \"{{{registryUrl}}}\"\n  pinned_version: \"{{{newValue}}}\"\n  kernel_asset_digest: \"{{{newDigest}}}\""
+    }
+  ],
+  "customDatasources": {
+    "mihomo": {
+      "format": "json",
+      "transformTemplates": [
+        "($tag := tag_name; $asset := assets[name = ('mihomo-linux-amd64-' & $tag & '.gz')]; $digest := $asset.digest; ($type($tag) = 'string' and $type($digest) = 'string' and draft = false and prerelease = false and $contains($tag, /^v[0-9]+\\.[0-9]+\\.[0-9]+$/) and $count($asset) = 1 and $contains($digest, /^sha256:[a-f0-9]{64}$/)) ? {'releases': [{'version': $tag, 'digest': $digest, 'releaseTimestamp': published_at, 'isStable': true, 'changelogUrl': html_url}]} : {'releases': []})"
+      ]
+    }
+  },
+  "packageRules": [
+    {
+      "matchManagers": ["pep621"],
+      "matchDepTypes": ["requires-python"],
+      "enabled": false
+    },
+    {
+      "matchManagers": ["pep621"],
+      "matchDepTypes": ["project.dependencies", "dependency-groups"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "python-dependencies"
+    },
+    {
+      "matchManagers": ["pep621"],
+      "matchDepTypes": ["project.dependencies", "dependency-groups"],
+      "matchUpdateTypes": ["major"],
+      "groupName": "python-dependencies-major"
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "matchDepTypes": ["action", "workflow"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "github-actions"
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "matchDepTypes": ["action", "workflow"],
+      "matchUpdateTypes": ["major"],
+      "groupName": "github-actions-major"
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "matchDepTypes": ["github-runner"],
+      "enabled": false
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "matchDepTypes": ["uses-with"],
+      "matchPackageNames": ["python"],
+      "allowedVersions": "/^3\\.14\\.\\d+$/"
+    },
+    {
+      "matchDatasources": ["custom.mihomo"],
+      "groupName": "mihomo-kernel",
+      "groupSlug": "mihomo-kernel",
+      "minimumReleaseAge": null,
+      "rollbackPrs": false,
+      "automerge": false
+    },
+    {
+      "matchDatasources": ["custom.mihomo"],
+      "matchUpdateTypes": ["digest", "pinDigest", "rollback", "replacement"],
+      "enabled": false
+    }
+  ]
+}

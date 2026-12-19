@@ -14,6 +14,60 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  kernel-integrity:
+    name: "Mihomo 内核完整性巡检"
+    if: vars.MIHOMO_UPDATE_PROVIDER == 'renovate' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 安装 Python 环境
+        uses: ./.github/actions/setup-python-env
+        with:
+          runtime-only: 'true'
+      - name: 从固定 Release 重新验证 AMD64 内核和规则内容
+        run: python scripts/convert_mrs.py --verify-current-kernel --force-download
+
+  kernel-integrity-alert:
+    name: "Mihomo 内核完整性告警"
+    needs: kernel-integrity
+    if: always() && vars.MIHOMO_UPDATE_PROVIDER == 'renovate' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+    concurrency:
+      group: mihomo-integrity-alert
+      cancel-in-progress: false
+    steps:
+      - name: 维护固定内核告警
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESULT: ${{ needs.kernel-integrity.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          TITLE="[告警] Mihomo 内核自动升级失败"
+          NUMBER=$(gh issue list --state open --limit 1000 --json number,title \
+            --jq "[.[] | select(.title == \"$TITLE\") | .number] | first // empty")
+          if [ "$RESULT" = "success" ]; then
+            if [ -n "$NUMBER" ]; then
+              gh issue close "$NUMBER" --comment "内核完整性巡检已恢复。Run: $RUN_URL"
+            fi
+          else
+            BODY=$(printf 'Mihomo 内核完整性巡检未通过，请检查固定版本、资产摘要和转换日志。\n\n- 结果: %s\n- Run: %s\n' "$RESULT" "$RUN_URL")
+            if [ -n "$NUMBER" ]; then
+              gh issue comment "$NUMBER" --body "$BODY"
+            else
+              gh issue create --title "$TITLE" --body "$BODY"
+            fi
+          fi
+
   osv-scanner:
     name: "OSV 依赖漏洞扫描"
     runs-on: ubuntu-latest

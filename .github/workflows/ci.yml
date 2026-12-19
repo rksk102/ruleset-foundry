@@ -218,6 +218,34 @@ jobs:
         uses: ./.github/actions/setup-python-env
         with:
           runtime-only: 'true'
+      - name: 验证 Renovate 内核更新范围和上游版本
+        id: renovate-kernel
+        if: github.event_name == 'pull_request' && (github.event.pull_request.user.id == 29139614 || github.event.pull_request.user.login == 'renovate[bot]')
+        env:
+          PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
+          PR_AUTHOR_LOGIN: ${{ github.event.pull_request.user.login }}
+          PR_AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$PR_AUTHOR_ID" != "29139614" || "$PR_AUTHOR_LOGIN" != "renovate[bot]" ||
+                "$PR_AUTHOR_TYPE" != "Bot" || "$HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" ||
+                "$BASE_BRANCH" != "main" ]]; then
+            echo "::error::Renovate PR 身份、仓库或目标分支不匹配"
+            exit 1
+          fi
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Renovate PR 缺少有效 base/head SHA"
+            exit 1
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE_SHA" "$HEAD_SHA"
+          git diff --no-ext-diff --no-textconv --quiet HEAD "$HEAD_SHA" -- config.yaml
+          python scripts/kernel_pin.py --verify-pr \
+            --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" --head-branch "$HEAD_BRANCH"
       - name: 计算内核缓存键
         id: kernel-key
         env:
@@ -245,7 +273,19 @@ jobs:
       - name: 校验当前内核可运行
         env:
           PYTHONPATH: ${{ github.workspace }}/scripts
-        run: python scripts/convert_mrs.py --verify-current-kernel
+          KERNEL_CHANGED: ${{ steps.renovate-kernel.outputs.kernel_changed }}
+          RENOVATE_VALIDATION: ${{ steps.renovate-kernel.outcome }}
+        run: |
+          set -euo pipefail
+          args=(--verify-current-kernel)
+          if [ "$RENOVATE_VALIDATION" = "success" ] && [[ "$KERNEL_CHANGED" != "true" && "$KERNEL_CHANGED" != "false" ]]; then
+            echo "::error::Renovate 内核校验缺少有效变更结果"
+            exit 1
+          fi
+          if [ "$KERNEL_CHANGED" = "true" ]; then
+            args+=(--force-download)
+          fi
+          python scripts/convert_mrs.py "${args[@]}"
 
   codeql-actions:
     name: "Analyze (actions)"

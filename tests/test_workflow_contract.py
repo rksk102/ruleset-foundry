@@ -174,11 +174,13 @@ def test_write_jobs_gate_on_default_branch():
 def test_kernel_write_and_notify_gate_on_default_branch():
     workflow = load_workflow("kernel-bump.yml")
     commit_if = workflow["jobs"]["commit"]["if"]
+    provider_gate = "vars.MIHOMO_UPDATE_PROVIDER != 'renovate'"
+    assert workflow["jobs"]["prepare"]["if"] == provider_gate
     assert commit_if.startswith(
-        "needs.prepare.outputs.changed == 'true' && needs.validate_amd64.result == 'success' && "
+        f"{provider_gate} && needs.prepare.outputs.changed == 'true' && needs.validate_amd64.result == 'success' && "
     )
     assert commit_if.endswith(DEFAULT_BRANCH_GATE)
-    assert workflow["jobs"]["notify-on-failure"]["if"] == f"always() && {DEFAULT_BRANCH_GATE}"
+    assert workflow["jobs"]["notify-on-failure"]["if"] == f"always() && {provider_gate} && {DEFAULT_BRANCH_GATE}"
 
 
 def test_kernel_bump_commit_prepares_python_environment():
@@ -246,6 +248,88 @@ def test_ci_kernel_smoke_and_pipeline_cache_only_the_pinned_archive():
             assert step["with"]["key"].startswith("mihomo-v3-")
             assert "restore-keys" not in step["with"]
 
+
+@pytest.mark.parametrize("invalid", [None, "PR_AUTHOR_ID", "PR_AUTHOR_TYPE", "PR_AUTHOR_LOGIN",
+                                     "HEAD_REPOSITORY", "BASE_BRANCH", "HEAD_SHA"])
+def test_renovate_kernel_ci_binds_bot_identity_and_exact_commits(work_dir, invalid):
+    job = load_workflow("ci.yml")["jobs"]["kernel-smoke"]
+    step = next(item for item in job["steps"] if item.get("id") == "renovate-kernel")
+    env = {
+        "PR_AUTHOR_ID": "29139614", "PR_AUTHOR_TYPE": "Bot", "PR_AUTHOR_LOGIN": "renovate[bot]",
+        "HEAD_REPOSITORY": "owner/repo", "GITHUB_REPOSITORY": "owner/repo", "BASE_BRANCH": "main",
+        "BASE_SHA": "a" * 40, "HEAD_SHA": "b" * 40, "HEAD_BRANCH": "renovate/mihomo-kernel",
+    }
+    if invalid:
+        env[invalid] = "unexpected"
+    for command in ("git", "python"):
+        fake = work_dir / command
+        fake.write_text('#!/bin/bash\nprintf "%s\\n" "$0 $*" >> calls.txt\n', encoding="utf-8")
+        fake.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", step["run"]], cwd=work_dir, capture_output=True, text=True,
+        env={**os.environ, **env, "PATH": f"{work_dir}{os.pathsep}{os.environ['PATH']}"},
+    )
+    assert (result.returncode == 0) == (invalid is None), result.stdout + result.stderr
+    calls = work_dir / "calls.txt"
+    if invalid:
+        assert "Renovate PR" in result.stdout
+        assert not calls.exists()
+    else:
+        assert calls.read_text().splitlines() == [
+            f"{work_dir}/git fetch --no-tags --depth=1 origin {'a' * 40} {'b' * 40}",
+            f"{work_dir}/git diff --no-ext-diff --no-textconv --quiet HEAD {'b' * 40} -- config.yaml",
+            f"{work_dir}/python scripts/kernel_pin.py --verify-pr --base-sha {'a' * 40} "
+            f"--head-sha {'b' * 40} --head-branch renovate/mihomo-kernel",
+        ]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "changed", "expected"),
+    [("success", "true", "--force-download"), ("success", "false", ""),
+     ("skipped", "", ""), ("success", "", None)],
+)
+def test_renovate_kernel_change_forces_fresh_asset_verification(work_dir, outcome, changed, expected):
+    step = _step(load_workflow("ci.yml")["jobs"]["kernel-smoke"], "校验当前内核可运行")
+    python = work_dir / "python"
+    python.write_text('#!/bin/bash\nprintf "%s\\n" "$*" > arguments.txt\n', encoding="utf-8")
+    python.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", step["run"]], cwd=work_dir, capture_output=True, text=True,
+        env={
+            **os.environ, "KERNEL_CHANGED": changed, "RENOVATE_VALIDATION": outcome,
+            "PATH": f"{work_dir}{os.pathsep}{os.environ['PATH']}",
+        },
+    )
+    assert (result.returncode == 0) == (expected is not None), result.stdout + result.stderr
+    arguments = work_dir / "arguments.txt"
+    if expected is None:
+        assert not arguments.exists()
+        assert "缺少有效变更结果" in result.stdout
+    else:
+        assert arguments.read_text().strip() == f"scripts/convert_mrs.py --verify-current-kernel {expected}".strip()
+
+
+@pytest.mark.parametrize("same_pin", [True, False])
+def test_renovate_kernel_ci_tests_the_validated_head_config(work_dir, same_pin):
+    _init_git_repo(work_dir)
+    config = work_dir / "config.yaml"
+    config.write_text('mihomo:\n  pinned_version: "v1.0.0"\n', encoding="utf-8")
+    _git(work_dir, "add", "config.yaml")
+    _git(work_dir, "commit", "-qm", "head")
+    head = _git(work_dir, "rev-parse", "HEAD")
+    (work_dir / "another.txt").write_text("base update\n", encoding="utf-8")
+    if not same_pin:
+        config.write_text('mihomo:\n  pinned_version: "v2.0.0"\n', encoding="utf-8")
+    _git(work_dir, "add", ".")
+    _git(work_dir, "commit", "-qm", "tested")
+    step = next(item for item in load_workflow("ci.yml")["jobs"]["kernel-smoke"]["steps"]
+                if item.get("id") == "renovate-kernel")
+    command = next(line for line in step["run"].splitlines() if line.startswith("git diff "))
+    result = subprocess.run(
+        ["bash", "-c", command], cwd=work_dir, capture_output=True, text=True,
+        env={**os.environ, "HEAD_SHA": head},
+    )
+    assert (result.returncode == 0) is same_pin, result.stdout + result.stderr
 
 
 def test_pipeline_uses_configured_output_dirs_for_artifacts():
@@ -1284,7 +1368,13 @@ def test_publish_runs_serialize_latest_writes_across_publish_workflows():
             "group": "default-branch-write",
             "cancel-in-progress": False,
         }
-        assert all("concurrency" not in job for job in workflow["jobs"].values())
+        for job_id, job in workflow["jobs"].items():
+            if name == "kernel-bump.yml" and job_id == "notify-on-failure":
+                assert job["concurrency"] == {
+                    "group": "mihomo-integrity-alert", "cancel-in-progress": False,
+                }
+            else:
+                assert "concurrency" not in job
 
 
 def test_release_repair_stamps_generation_before_writing_latest(work_dir):

@@ -24,6 +24,11 @@
 - `kernel-bump.yml` 验证新版本及 AMD64 资产摘要后，把更新提交到固定的 `automation/mihomo-kernel`
   分支并创建 PR，经同一 CI run 的必需检查、CodeQL 分析和文件白名单核验后，由机器人按精确 HEAD
   调用 GitHub 服务端合并 API，不再直接推送，也不让异步授权继承到后续提交。
+  切换仓库变量 `MIHOMO_UPDATE_PROVIDER` 为 `renovate` 后，旧升级写入任务停用，
+  `security-scan.yml` 在默认分支定期从固定 Release 重新验证内核并维护完整性告警。
+- Renovate 内核 PR 在 CI 中核对 Bot 身份、同仓分支、精确 base/head 和配置差异。
+  只允许更新 `config.yaml` 的版本和资产摘要，要求版本严格递增且与实时正式 Release 一致，
+  并重新下载验证 AMD64 资产和转换内容。Renovate 初始配置需要人工批准更新与合并。
 - 同一 tag 下只允许自动补全空摘要；已有非空摘要与上游资产不一致时，自动升级会失败并告警，
   不会直接改写信任锚，必须人工核查后处理。
 - 上游规则是不可信文本，不会被当作代码执行，但内容会原样进入发布产物。

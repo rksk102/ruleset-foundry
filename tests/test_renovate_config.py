@@ -1,0 +1,228 @@
+"""托管 Renovate 配置的观察期安全边界与内核原子升级契约。
+
+regex 提取与 autoReplace 按 Renovate 源码语义在本地模拟（JS 命名组转 Python 语法、noEscape 模板最小求值）。
+JSONata 表达式的真实引擎求值属于迁移验证证据，不依赖 CI 未提供的 Node 工具；
+真实托管引擎、GitHub 权限与合并行为不在本测试证明范围内。
+"""
+
+import json
+import re
+from pathlib import Path
+
+import yaml
+from config_loader import KERNEL_DIGEST_RE
+
+REPO = Path(__file__).resolve().parent.parent
+RENOVATE = json.loads((REPO / "renovate.json").read_text(encoding="utf-8"))
+CONFIG_TEXT = (REPO / "config.yaml").read_text(encoding="utf-8")
+KERNEL_MANAGER = next(m for m in RENOVATE["customManagers"] if m.get("datasourceTemplate") == "custom.mihomo")
+KERNEL_RULES = [r for r in RENOVATE["packageRules"] if "custom.mihomo" in r.get("matchDatasources", [])]
+
+
+def kernel_rule(update_types=None):
+    return next(
+        r for r in KERNEL_RULES if ("matchUpdateTypes" in r) == (update_types is not None)
+    )
+
+
+def js_regex(pattern):
+    """RE2/JS 命名组语法 (?<name>…) 转为 Python (?P<name>…)；本配置不含其他 JS 专属语法。"""
+    return re.compile(re.sub(r"\(\?<([A-Za-z]\w*)>", r"(?P<\1>", pattern))
+
+
+def extract_kernel(content):
+    return list(js_regex(KERNEL_MANAGER["matchStrings"][0]).finditer(content))
+
+
+def render_auto_replace(match, new_value, new_digest):
+    """按 doAutoReplace 的模板分支渲染：noEscape、仅替换已存在字段，不引入条件块。"""
+    template = KERNEL_MANAGER["autoReplaceStringTemplate"]
+    assert "{{#if" not in template and "{{#unless" not in template, "本求值器只支持无条件模板"
+    fields = {**match.groupdict(), "newValue": new_value, "newDigest": new_digest}
+    return re.sub(r"\{\{\{(\w+)\}\}\}", lambda m: fields[m.group(1)], template)
+
+
+class TestObservationSafety:
+    """旧 Dependabot/内核机器人仍在运行：任何自动合并或未经批准的 PR 都会构成双写入方。"""
+
+    def test_no_automerge_anywhere(self):
+        assert RENOVATE["automerge"] is False
+        rules_with_automerge = [r for r in RENOVATE["packageRules"] if "automerge" in r]
+        assert rules_with_automerge, "内核规则必须显式保持 automerge=false，防止后续全局放开时被动继承"
+        assert all(r["automerge"] is False for r in rules_with_automerge)
+
+    def test_updates_require_dashboard_approval(self):
+        dashboard = RENOVATE["dependencyDashboard"]
+        enabled = dashboard["enabled"] if isinstance(dashboard, dict) else dashboard
+        assert enabled is True
+        assert RENOVATE["dependencyDashboardApproval"] is True
+
+    def test_vulnerability_updates_stay_disabled_until_takeover(self):
+        assert RENOVATE["vulnerabilityAlerts"] == {"enabled": False}
+
+    def test_lock_file_maintenance_disabled(self):
+        assert RENOVATE["lockFileMaintenance"]["enabled"] is False
+
+    def test_weekly_monday_window_in_shanghai_timezone(self):
+        assert RENOVATE["timezone"] == "Asia/Shanghai"
+        schedules = RENOVATE["schedule"]
+        assert len(schedules) == 1
+        minute, hour, dom, month, dow = schedules[0].split()
+        assert minute == "*", "Renovate 拒绝非 * 分钟的 cron 表达式"
+        assert dow == "1" and dom == "*" and month == "*"
+        start, end = (int(part) for part in hour.split("-"))
+        assert 0 <= start < end <= 23
+
+
+class TestDependencyScope:
+    """manager 白名单和 depType 选择器决定四组分组与独立工具更新是否按预期生效。"""
+
+    def test_enabled_managers_cover_pyproject_actions_and_kernel_only(self):
+        assert RENOVATE["enabledManagers"] == ["pep621", "github-actions", "custom.regex"]
+        assert RENOVATE["branchPrefix"] == "renovate/"
+
+    def test_four_dependabot_groups_preserved(self):
+        grouped = {
+            (tuple(r["matchManagers"]), tuple(r["matchDepTypes"]), tuple(r["matchUpdateTypes"])): r["groupName"]
+            for r in RENOVATE["packageRules"]
+            if "groupName" in r and "matchUpdateTypes" in r
+        }
+        assert grouped == {
+            (("pep621",), ("project.dependencies", "dependency-groups"), ("minor", "patch")): "python-dependencies",
+            (("pep621",), ("project.dependencies", "dependency-groups"), ("major",)): "python-dependencies-major",
+            (("github-actions",), ("action", "workflow"), ("minor", "patch")): "github-actions",
+            (("github-actions",), ("action", "workflow"), ("major",)): "github-actions-major",
+        }
+        dependabot = yaml.safe_load((REPO / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
+        for ecosystem in dependabot["updates"]:
+            assert set(ecosystem["groups"]) <= set(grouped.values()), (
+                "Renovate 分组必须覆盖旧 Dependabot 分组，避免接管后 PR 形态漂移"
+            )
+
+    def test_python_runtime_floor_and_runner_labels_not_updated(self):
+        disabled = [r for r in RENOVATE["packageRules"] if r.get("enabled") is False and "matchDepTypes" in r]
+        by_dep_types = {tuple(r["matchDepTypes"]): r for r in disabled}
+        assert by_dep_types[("requires-python",)]["matchManagers"] == ["pep621"]
+        assert by_dep_types[("github-runner",)]["matchManagers"] == ["github-actions"]
+
+    def test_setup_python_limited_to_current_minor(self):
+        rule = next(r for r in RENOVATE["packageRules"] if "allowedVersions" in r)
+        assert rule["matchDepTypes"] == ["uses-with"]
+        assert rule["matchPackageNames"] == ["python"]
+        pattern = re.compile(rule["allowedVersions"].strip("/"))
+        action = yaml.safe_load(
+            (REPO / ".github" / "actions" / "setup-python-env" / "action.yml").read_text(encoding="utf-8")
+        )
+        setup = next(s for s in action["runs"]["steps"] if s.get("uses", "").startswith("actions/setup-python@"))
+        current = setup["with"]["python-version"]
+        assert pattern.fullmatch(current), "allowedVersions 必须允许当前钉扎的 Python 版本"
+        major, minor, _ = current.split(".")
+        assert pattern.fullmatch(f"{major}.{minor}.999")
+        assert not pattern.fullmatch(f"{major}.{int(minor) + 1}.0")
+        assert not pattern.fullmatch(f"{int(major) + 1}.0.0")
+
+    def test_python_group_selectors_match_actual_pyproject_sections(self):
+        pyproject_text = (REPO / "pyproject.toml").read_text(encoding="utf-8")
+        assert "[project]" in pyproject_text and "dependencies = [" in pyproject_text
+        assert "[dependency-groups]" in pyproject_text
+        assert "optional-dependencies" not in pyproject_text, (
+            "新增 optional-dependencies 时须同步分组 depType，否则该类依赖脱离四个分组"
+        )
+
+    def test_seven_day_cooldown_strict_except_kernel(self):
+        assert RENOVATE["minimumReleaseAge"] == "7 days"
+        assert RENOVATE["internalChecksFilter"] == "strict"
+        cooldown_rules = [r for r in RENOVATE["packageRules"] if "minimumReleaseAge" in r]
+        assert len(cooldown_rules) == 1
+        assert cooldown_rules[0]["matchDatasources"] == ["custom.mihomo"]
+        assert cooldown_rules[0]["minimumReleaseAge"] is None
+
+
+class TestKernelAtomicUpgrade:
+    """版本与资产摘要必须来自同一 Release 并在一次替换中同时写入；任何漂移样本都不得进入升级。"""
+
+    def test_extracts_exactly_one_pinned_kernel_from_real_config(self):
+        matches = extract_kernel(CONFIG_TEXT)
+        assert len(matches) == 1
+        groups = matches[0].groupdict()
+        mihomo = yaml.safe_load(CONFIG_TEXT)["mihomo"]
+        assert groups["registryUrl"] == mihomo["repo_api"]
+        assert groups["currentValue"] == mihomo["pinned_version"]
+        assert groups["currentDigest"] == mihomo["kernel_asset_digest"]
+        assert KERNEL_DIGEST_RE.fullmatch(groups["currentDigest"])
+
+    def test_auto_replace_writes_both_fields_and_preserves_other_bytes(self):
+        template = KERNEL_MANAGER["autoReplaceStringTemplate"]
+        match_string = KERNEL_MANAGER["matchStrings"][0]
+        assert "(?<currentDigest>" in match_string
+        assert "{{{newDigest}}}" in template and "{{{newValue}}}" in template, (
+            "缺少任一字段会使版本更新丢摘要或摘要无法写入（confirmIfDepUpdated 拒绝该分支）"
+        )
+        match = extract_kernel(CONFIG_TEXT)[0]
+        new_value, new_digest = "v99.0.0", "sha256:" + "ab" * 32
+        updated = CONFIG_TEXT.replace(match.group(0), render_auto_replace(match, new_value, new_digest))
+        reextracted = extract_kernel(updated)
+        assert len(reextracted) == 1
+        assert reextracted[0].group("currentValue") == new_value
+        assert reextracted[0].group("currentDigest") == new_digest
+        assert reextracted[0].group("registryUrl") == match.group("registryUrl")
+        assert updated.replace(reextracted[0].group(0), "") == CONFIG_TEXT.replace(match.group(0), ""), (
+            "kernel_pin 的白名单校验要求 pin 行以外逐字节保留"
+        )
+        parsed = yaml.safe_load(updated)
+        expected = yaml.safe_load(CONFIG_TEXT)
+        expected["mihomo"]["pinned_version"] = new_value
+        expected["mihomo"]["kernel_asset_digest"] = new_digest
+        assert parsed == expected
+
+    def test_pin_line_layout_drift_breaks_extraction(self):
+        drifted = CONFIG_TEXT.replace('  pinned_version: "', '  pinned_version:  "', 1)
+        assert extract_kernel(drifted) == [], "格式漂移必须表现为提取失败而不是部分匹配"
+
+    def test_digest_versioning_and_naming_wired_to_custom_datasource(self):
+        assert KERNEL_MANAGER["managerFilePatterns"] == ["/^config\\.yaml$/"]
+        assert KERNEL_MANAGER["depNameTemplate"] == "MetaCubeX/mihomo"
+        versioning = KERNEL_MANAGER["versioningTemplate"]
+        assert versioning.startswith("regex:")
+        pinned = yaml.safe_load(CONFIG_TEXT)["mihomo"]["pinned_version"]
+        parsed = js_regex(versioning.removeprefix("regex:")).fullmatch(pinned)
+        assert parsed and set(parsed.groupdict()) == {"major", "minor", "patch"}
+        assert all(part.isdigit() for part in parsed.groupdict().values())
+        assert "mihomo" in RENOVATE["customDatasources"]
+
+    def test_kernel_group_slug_matches_ci_branch_contract(self):
+        rule = kernel_rule()
+        assert rule["groupName"] == "mihomo-kernel"
+        assert rule["groupSlug"] == "mihomo-kernel"
+        kernel_pin_source = (REPO / "scripts" / "kernel_pin.py").read_text(encoding="utf-8")
+        prefix = re.search(r'_KERNEL_BRANCH_PREFIX = "([^"]+)"', kernel_pin_source).group(1)
+        assert f"{RENOVATE['branchPrefix']}{rule['groupSlug']}" == prefix
+
+    def test_standalone_digest_and_rollback_updates_disabled(self):
+        rule = kernel_rule(update_types=True)
+        assert rule["enabled"] is False
+        assert set(rule["matchUpdateTypes"]) == {"digest", "pinDigest", "rollback", "replacement"}
+        assert kernel_rule()["rollbackPrs"] is False
+
+    def test_transform_binds_version_and_digest_to_the_same_release(self):
+        """静态契约：字段绑定与全部拒绝谓词必须存在；表达式求值行为由迁移验证用真实 JSONata 引擎取证。
+
+        $type 守卫不可删除：draft/prerelease/digest 缺失或非字符串时 $contains 直接抛错，
+        整个 datasource 查询失败而不是空候选，会掩盖上游异常。
+        """
+        transform = RENOVATE["customDatasources"]["mihomo"]["transformTemplates"][0]
+        for required in (
+            "'version': $tag",
+            "'digest': $digest",
+            "$asset := assets[name = ('mihomo-linux-amd64-' & $tag & '.gz')]",
+            "$digest := $asset.digest",
+            "$type($tag) = 'string'",
+            "$type($digest) = 'string'",
+            "draft = false",
+            "prerelease = false",
+            "$count($asset) = 1",
+            "/^v[0-9]+\\.[0-9]+\\.[0-9]+$/",
+            "/^sha256:[a-f0-9]{64}$/",
+            "{'releases': []}",
+        ):
+            assert required in transform, f"transformTemplates 缺少拒绝/绑定条件: {required}"
