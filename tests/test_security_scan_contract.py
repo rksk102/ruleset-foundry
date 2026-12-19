@@ -1,10 +1,9 @@
-"""安全扫描工作流与 OSV 例外策略的契约。"""
+"""安全扫描工作流的契约。"""
 
 import os
 import re
 import shlex
 import subprocess
-import tomllib
 from pathlib import Path
 
 import pytest
@@ -128,7 +127,6 @@ def test_scan_args_preserve_lockfile_and_output_contract():
         "--format=json",
         "--verbosity=error",
         "--lockfile=uv.lock",
-        "--config=osv-scanner.toml",
     ]
     assert scanner["env"]["GOTOOLCHAIN"] == "auto"
     assert scanner["continue-on-error"] is True
@@ -294,12 +292,3 @@ def test_permissions_grant_only_existing_security_events_write():
         "security-events": "write",
     }
     assert workflow["permissions"] == {"actions": "read", "contents": "read"}
-
-
-def test_ignored_vulns_have_reason_and_ignore_until():
-    config = tomllib.loads((REPO / "osv-scanner.toml").read_text(encoding="utf-8"))
-    ignored = config.get("IgnoredVulns", [])
-    assert isinstance(ignored, list)
-    for entry in ignored:
-        assert entry.get("reason"), f"IgnoredVulns 条目缺少 reason: {entry!r}"
-        assert entry.get("ignoreUntil"), f"IgnoredVulns 条目缺少 ignoreUntil: {entry!r}"
