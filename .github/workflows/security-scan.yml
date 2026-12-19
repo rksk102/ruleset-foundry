@@ -112,7 +112,6 @@ jobs:
             --format=json
             --verbosity=error
             --lockfile=uv.lock
-            --config=osv-scanner.toml
       - name: "Check that the scan completed"
         env:
           SCAN_OUTCOME: ${{ steps.scan.outcome }}
