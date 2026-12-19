@@ -1,4 +1,4 @@
-"""托管 Renovate 配置的观察期安全边界与内核原子升级契约。
+"""托管 Renovate 配置的自动合并边界与内核原子升级契约。
 
 regex 提取与 autoReplace 按 Renovate 源码语义在本地模拟（JS 命名组转 Python 语法、noEscape 模板最小求值）。
 JSONata 表达式的真实引擎求值属于迁移验证证据，不依赖 CI 未提供的 Node 工具；
@@ -42,24 +42,29 @@ def render_auto_replace(match, new_value, new_digest):
     return re.sub(r"\{\{\{(\w+)\}\}\}", lambda m: fields[m.group(1)], template)
 
 
-class TestObservationSafety:
-    """旧 Dependabot/内核机器人仍在运行：任何自动合并或未经批准的 PR 都会构成双写入方。"""
-
-    def test_no_automerge_anywhere(self):
+class TestAutomergePolicy:
+    def test_only_explicit_dependency_and_kernel_groups_automerge(self):
         assert RENOVATE["automerge"] is False
-        assert kernel_rule()["automerge"] is False
-        rules_with_automerge = [r for r in RENOVATE["packageRules"] if "automerge" in r]
-        assert rules_with_automerge, "内核规则必须显式保持 automerge=false，防止后续全局放开时被动继承"
-        assert all(r["automerge"] is False for r in rules_with_automerge)
+        assert RENOVATE["platformAutomerge"] is True
+        assert RENOVATE["automergeType"] == "pr"
+        assert RENOVATE["automergeStrategy"] == "merge-commit"
+        assert RENOVATE["rebaseWhen"] == "behind-base-branch"
+        assert {r["groupName"] for r in RENOVATE["packageRules"] if r.get("automerge")} == {
+            "python-dependencies", "python-dependencies-major", "github-actions",
+            "github-actions-major", "mihomo-kernel",
+        }
 
-    def test_updates_require_dashboard_approval(self):
+    def test_updates_keep_dashboard_without_approval_gate(self):
         dashboard = RENOVATE["dependencyDashboard"]
         enabled = dashboard["enabled"] if isinstance(dashboard, dict) else dashboard
         assert enabled is True
-        assert RENOVATE["dependencyDashboardApproval"] is True
+        assert RENOVATE["dependencyDashboardApproval"] is False
 
-    def test_vulnerability_updates_stay_disabled_until_takeover(self):
-        assert RENOVATE["vulnerabilityAlerts"] == {"enabled": False}
+    def test_vulnerability_updates_are_enabled_for_manual_merge(self):
+        assert RENOVATE["vulnerabilityAlerts"] == {"enabled": True, "automerge": False}
+        ordinary_rules = [r for r in RENOVATE["packageRules"] if r.get("automerge") and "matchManagers" in r]
+        assert len(ordinary_rules) == 4
+        assert all(r["matchJsonata"] == ["$not(isVulnerabilityAlert = true)"] for r in ordinary_rules)
 
     def test_lock_file_maintenance_disabled(self):
         assert RENOVATE["lockFileMaintenance"]["enabled"] is False
@@ -82,7 +87,7 @@ class TestDependencyScope:
         assert RENOVATE["enabledManagers"] == ["pep621", "github-actions", "custom.regex"]
         assert RENOVATE["branchPrefix"] == "renovate/"
 
-    def test_four_dependabot_groups_preserved(self):
+    def test_four_dependency_groups_preserved(self):
         grouped = {
             (tuple(r["matchManagers"]), tuple(r["matchDepTypes"]), tuple(r["matchUpdateTypes"])): r["groupName"]
             for r in RENOVATE["packageRules"]
@@ -94,11 +99,6 @@ class TestDependencyScope:
             (("github-actions",), ("action", "workflow"), ("minor", "patch")): "github-actions",
             (("github-actions",), ("action", "workflow"), ("major",)): "github-actions-major",
         }
-        dependabot = yaml.safe_load((REPO / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
-        for ecosystem in dependabot["updates"]:
-            assert set(ecosystem["groups"]) <= set(grouped.values()), (
-                "Renovate 分组必须覆盖旧 Dependabot 分组，避免接管后 PR 形态漂移"
-            )
 
     def test_python_runtime_floor_and_runner_labels_not_updated(self):
         disabled = [r for r in RENOVATE["packageRules"] if r.get("enabled") is False and "matchDepTypes" in r]

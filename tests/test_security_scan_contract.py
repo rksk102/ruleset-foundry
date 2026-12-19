@@ -58,17 +58,17 @@ def test_triggers_include_weekly_schedule_and_dispatch():
     [("success", "42", "issue close 42"), ("success", "", None),
      ("failure", "42", "issue comment 42"), ("cancelled", "", "issue create")],
 )
-def test_kernel_integrity_handoff_preserves_alert_recovery(work_dir, result, existing, expected):
-    jobs = load_workflow()["jobs"]
+def test_kernel_integrity_scan_preserves_alert_recovery(work_dir, result, existing, expected):
+    workflow = load_workflow()
+    jobs = workflow["jobs"]
     integrity = jobs["kernel-integrity"]
     alert = jobs["kernel-integrity-alert"]
-    assert "vars.MIHOMO_UPDATE_PROVIDER == 'renovate'" in integrity["if"]
+    assert integrity["if"] == "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
     assert alert["needs"] == "kernel-integrity"
-    assert "vars.MIHOMO_UPDATE_PROVIDER == 'renovate'" in alert["if"]
+    assert alert["if"] == f"always() && {integrity['if']}"
     assert integrity["permissions"] == {"contents": "read"}
     assert alert["permissions"] == {"issues": "write"}
-    legacy = yaml.safe_load((REPO / ".github/workflows/kernel-bump.yml").read_text(encoding="utf-8"))
-    assert alert["concurrency"] == legacy["jobs"]["notify-on-failure"]["concurrency"]
+    assert workflow["concurrency"] == {"group": "security-scan", "cancel-in-progress": False}
     assert integrity["steps"][-1]["run"] == "python scripts/convert_mrs.py --verify-current-kernel --force-download"
     gh = work_dir / "gh"
     gh.write_text(

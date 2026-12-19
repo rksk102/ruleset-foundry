@@ -16,7 +16,7 @@ concurrency:
 jobs:
   kernel-integrity:
     name: "Mihomo 内核完整性巡检"
-    if: vars.MIHOMO_UPDATE_PROVIDER == 'renovate' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -35,14 +35,11 @@ jobs:
   kernel-integrity-alert:
     name: "Mihomo 内核完整性告警"
     needs: kernel-integrity
-    if: always() && vars.MIHOMO_UPDATE_PROVIDER == 'renovate' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: always() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
       issues: write
-    concurrency:
-      group: mihomo-integrity-alert
-      cancel-in-progress: false
     steps:
       - name: 维护固定内核告警
         env:
@@ -52,7 +49,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          TITLE="[告警] Mihomo 内核自动升级失败"
+          TITLE="[告警] Mihomo 内核完整性巡检失败"
           NUMBER=$(gh issue list --state open --limit 1000 --json number,title \
             --jq "[.[] | select(.title == \"$TITLE\") | .number] | first // empty")
           if [ "$RESULT" = "success" ]; then

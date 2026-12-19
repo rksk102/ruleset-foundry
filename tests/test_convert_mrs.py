@@ -1,8 +1,6 @@
 import gzip
 import hashlib
 import io
-import os
-import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -511,30 +509,6 @@ class TestVerifyKernelArchitecture:
             convert_mrs.verify_kernel_file(target, hashlib.sha256(target.read_bytes()).hexdigest())
 
 
-class TestSetConfigField:
-    def test_replaces_single_occurrence(self):
-        text = 'mihomo:\n  pinned_version: "v1.19.30"\n'
-        out = convert_mrs._set_config_field(text, "pinned_version", "v1.19.32")
-        assert '"v1.19.32"' in out
-        assert "v1.19.30" not in out
-
-    def test_accepts_unquoted_values(self):
-        text = "mihomo:\n  pinned_version: v1.0\n  kernel_sha256: 'aa'\n"
-        assert 'pinned_version: "v2.0"' in convert_mrs._set_config_field(text, "pinned_version", "v2.0")
-        assert 'kernel_sha256: "bb"' in convert_mrs._set_config_field(text, "kernel_sha256", "bb")
-
-    def test_missing_key_exits(self):
-        with pytest.raises(SystemExit) as exc:
-            convert_mrs._set_config_field("mihomo:\n", "pinned_version", "v1")
-        assert exc.value.code == 1
-
-    def test_duplicate_key_exits(self):
-        text = 'pinned_version: "a"\npinned_version: "b"\n'
-        with pytest.raises(SystemExit) as exc:
-            convert_mrs._set_config_field(text, "pinned_version", "c")
-        assert exc.value.code == 1
-
-
 class TestGetRuleType:
     def test_ipcidr(self):
         assert convert_mrs.get_rule_type(["direct", "ipcidr", "Owner", "cn.txt"]) == "ipcidr"
@@ -578,100 +552,6 @@ class TestHasValidContent:
         monkeypatch.setattr("builtins.open", lambda *a, **k: (_ for _ in ()).throw(PermissionError("denied")))
         with pytest.raises(PermissionError):
             convert_mrs.has_valid_content(str(target))
-
-
-class TestBumpConfig:
-    def run_with(self, monkeypatch, work_dir, tag, assets, config_text):
-        cfg = work_dir / "config.yaml"
-        cfg.write_text(config_text, encoding="utf-8")
-        monkeypatch.setattr(
-            convert_mrs,
-            "_fetch_latest_release_info",
-            lambda max_retries=3, pinned=None: {"tag_name": tag, "assets": assets},
-        )
-        monkeypatch.chdir(work_dir)
-        convert_mrs.bump_config()
-        return cfg.read_text(encoding="utf-8")
-
-    def test_same_tag_must_still_verify_asset(self, monkeypatch, work_dir):
-        text = 'mihomo:\n  pinned_version: "v9.9.9"\n'
-        with pytest.raises(SystemExit) as exc:
-            self.run_with(monkeypatch, work_dir, "v9.9.9", [], text)
-        assert exc.value.code == 1
-
-    def test_missing_asset_exits(self, monkeypatch, work_dir):
-        with pytest.raises(SystemExit) as exc:
-            self.run_with(monkeypatch, work_dir, "v9.9.9", [], 'mihomo:\n  pinned_version: "v1.0.0"\n')
-        assert exc.value.code == 1
-
-    def test_missing_digest_exits(self, monkeypatch, work_dir):
-        assets = [{"name": "mihomo-linux-amd64-v9.9.9.gz", "browser_download_url": "https://example.com/k.gz"}]
-        with pytest.raises(SystemExit) as exc:
-            self.run_with(monkeypatch, work_dir, "v9.9.9", assets, 'mihomo:\n  pinned_version: "v1.0.0"\n')
-        assert exc.value.code == 1
-
-
-class TestBumpConfigExactAsset:
-    CONFIG = (
-        "mihomo:\n"
-        '  pinned_version: "v1.0.0"\n'
-        '  kernel_asset_digest: "sha256:' + "a" * 64 + '"\n'
-    )
-
-    def _bump(self, monkeypatch, work_dir, tag, assets):
-        (work_dir / "config.yaml").write_text(self.CONFIG, encoding="utf-8")
-        monkeypatch.setattr(
-            convert_mrs,
-            "_fetch_latest_release_info",
-            lambda max_retries=3, pinned=None: {"tag_name": tag, "assets": assets},
-        )
-        monkeypatch.chdir(work_dir)
-        convert_mrs.bump_config()
-
-    def test_no_guess_when_exact_asset_absent(self, monkeypatch, work_dir):
-        assets = [
-            asset("mihomo-linux-amd64-v9.9.8.gz"),
-            asset("mihomo-linux-amd64-compatible-v9.9.9.gz"),
-        ]
-        with pytest.raises(SystemExit) as ei:
-            self._bump(monkeypatch, work_dir, "v9.9.9", assets)
-        assert ei.value.code == 1
-
-    def test_selection_receives_the_target_tag(self, monkeypatch, work_dir):
-        seen = {}
-
-        def fake_select(assets, tag_name):
-            seen.setdefault("calls", []).append(tag_name)
-            return None
-
-        monkeypatch.setattr(convert_mrs, "select_kernel_asset", fake_select)
-        with pytest.raises(SystemExit):
-            self._bump(monkeypatch, work_dir, "v9.9.9", [asset("mihomo-linux-amd64-v9.9.9.gz")])
-        assert seen == {"calls": ["v9.9.9"]}
-
-    def test_bump_rejects_arm64_only_release(self, monkeypatch, work_dir):
-        assets = [asset("mihomo-linux-arm64-v9.9.9.gz")]
-        downloads = []
-        monkeypatch.setattr(convert_mrs, "_download_kernel", lambda *a, **k: downloads.append(a))
-        with pytest.raises(SystemExit) as exc:
-            self._bump(monkeypatch, work_dir, "v9.9.9", assets)
-        assert exc.value.code == 1
-        assert downloads == []
-
-
-class TestBumpConfigTagValidation:
-    def test_unsafe_tag_is_rejected(self, monkeypatch, work_dir):
-        monkeypatch.chdir(work_dir)
-        monkeypatch.setattr(
-            convert_mrs,
-            "_fetch_latest_release_info",
-            lambda *a, **k: {"tag_name": "bad\n::error::x", "assets": []},
-        )
-        monkeypatch.setattr(convert_mrs, "error", lambda *a, **k: None)
-        monkeypatch.setattr(convert_mrs, "gh_error", lambda *a, **k: None)
-        with pytest.raises(SystemExit) as exc:
-            convert_mrs.bump_config()
-        assert exc.value.code == 1
 
 
 class TestNoTokenInjection:
@@ -733,15 +613,24 @@ class TestConfigGuard:
             convert_mrs.ensure_config_usable()
         assert ei.value.code == 1
 
-    def test_main_aborts_before_bump_when_config_ignored(self, monkeypatch, work_dir):
+    def test_main_aborts_before_verification_when_config_ignored(self, monkeypatch, work_dir):
         self.break_yaml(monkeypatch, work_dir)
         called = []
-        monkeypatch.setattr(convert_mrs, "bump_config", lambda: called.append(True))
-        monkeypatch.setattr(sys, "argv", ["convert_mrs.py", "--bump-config"])
+        monkeypatch.setattr(convert_mrs, "get_latest_mihomo", lambda **kwargs: called.append(True))
+        monkeypatch.setattr(sys, "argv", ["convert_mrs.py", "--verify-current-kernel"])
         with pytest.raises(SystemExit) as ei:
             convert_mrs.main()
         assert ei.value.code == 1
-        assert called == [], "配置未生效时不得进入 --bump-config"
+        assert called == [], "配置未生效时不得准备内核"
+
+    def test_retired_bump_option_fails_before_kernel_or_product_access(self, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "argv", ["convert_mrs.py", "--bump-config"])
+        monkeypatch.setattr(convert_mrs, "ensure_kernel_platform", lambda: pytest.fail("进入内核准备"))
+        monkeypatch.setattr(convert_mrs, "ensure_products_anchored", lambda: pytest.fail("进入产物转换"))
+        with pytest.raises(SystemExit) as exc:
+            convert_mrs.main()
+        assert exc.value.code == 2
+        assert "--bump-config" in capsys.readouterr().err
 
     def test_yaml_available_loads_actual_config(self, monkeypatch, work_dir):
         cfg = work_dir / "config.yaml"
@@ -752,27 +641,6 @@ class TestConfigGuard:
         convert_mrs.ensure_config_usable()
 
         assert config_loader.get("mihomo", "pinned_version") == "v1"
-
-
-class TestBumpQueriesLatest:
-    def test_bump_actually_requests_the_latest_url(self, monkeypatch, work_dir):
-        seen = []
-
-        def fake_urlopen(req, timeout=None):
-            seen.append(req.full_url)
-            raise RuntimeError("stop-after-recording")
-
-        monkeypatch.setattr(convert_mrs, "_open_url", fake_urlopen)
-        monkeypatch.setattr(convert_mrs.time, "sleep", lambda _s: None)
-        monkeypatch.chdir(work_dir)
-        (work_dir / "config.yaml").write_text(
-            'mihomo:\n  pinned_version: "v1.19.30"\n  kernel_asset_digest: ""\n', encoding="utf-8"
-        )
-        with pytest.raises(RuntimeError):
-            convert_mrs.bump_config()
-        assert seen, "bump 路径没有发出任何请求"
-        assert seen[0].endswith("/releases/latest"), seen[0]
-        assert "/tags/" not in seen[0]
 
 
 class TestGetLatestMihomo:
@@ -1210,109 +1078,3 @@ class TestSmokeConvert:
         assert exc.value.code == 1
         assert not (work_dir / "smoke-input.txt").exists()
         assert not (work_dir / "smoke-output.mrs").exists()
-
-
-class TestBumpConfigRecomputesSameTag:
-    TAG = "v9.9.9"
-    PAYLOAD = elf_binary(0x3E)
-    ARCHIVE = gzip.compress(PAYLOAD, mtime=0)
-    DIGEST = "sha256:" + hashlib.sha256(ARCHIVE).hexdigest()
-
-    def config_text(self, tag=None, digest=None):
-        return (
-            "mihomo:\n"
-            f'  pinned_version: "{self.TAG if tag is None else tag}"\n'
-            f'  kernel_asset_digest: "{self.DIGEST if digest is None else digest}"\n'
-        )
-
-    def release_assets(self, tag=None):
-        target = self.TAG if tag is None else tag
-        return [asset(f"mihomo-linux-amd64-{target}.gz", self.DIGEST)]
-
-    def run_bump(self, monkeypatch, work_dir, config_text, *, tag=None, assets=None):
-        cfg = work_dir / "config.yaml"
-        cfg.write_text(config_text, encoding="utf-8")
-        os.chmod(cfg, 0o400)
-        gh_output = work_dir / "gh_output.txt"
-        monkeypatch.chdir(work_dir)
-        monkeypatch.setenv("GITHUB_OUTPUT", str(gh_output))
-        monkeypatch.setattr(convert_mrs, "KERNEL_CACHE_DIR", work_dir / "cache")
-        monkeypatch.setattr(convert_mrs, "KERNEL_BIN", str(work_dir / "cache" / "mihomo"))
-        monkeypatch.setattr(
-            convert_mrs,
-            "_fetch_latest_release_info",
-            lambda max_retries=3, pinned=None: {
-                "tag_name": self.TAG if tag is None else tag,
-                "assets": self.release_assets(tag) if assets is None else assets,
-            },
-        )
-        downloads = []
-
-        def open_url(request, timeout=None):
-            downloads.append(request.full_url)
-            return io.BytesIO(self.ARCHIVE)
-
-        monkeypatch.setattr(convert_mrs, "_open_url", open_url)
-        monkeypatch.setattr(convert_mrs.time, "sleep", lambda *_: None)
-        kernel_runs = []
-        def run_kernel(candidate):
-            kernel_runs.append(Path(candidate).read_bytes())
-            return "Mihomo Meta v9.9.9"
-
-        monkeypatch.setattr(convert_mrs, "_verify_kernel", run_kernel)
-        smoke = []
-        monkeypatch.setattr(convert_mrs, "_smoke_convert", lambda candidate: smoke.append(Path(candidate).read_bytes()))
-        for name in ("info", "warning", "error", "success", "group_start", "group_end", "gh_error"):
-            monkeypatch.setattr(convert_mrs, name, lambda *a, **k: None)
-        convert_mrs.bump_config()
-        return cfg, gh_output, downloads, kernel_runs, smoke
-
-    def test_exact_match_is_noop_after_recompute(self, monkeypatch, work_dir):
-        text = self.config_text()
-        cfg, gh_output, downloads, kernel_runs, smoke = self.run_bump(monkeypatch, work_dir, text)
-
-        assert cfg.read_text(encoding="utf-8") == text
-        assert not gh_output.exists(), "完全匹配时不得输出 changed"
-        assert downloads == [f"https://example.com/mihomo-linux-amd64-{self.TAG}.gz"]
-        assert kernel_runs == []
-        assert smoke == []
-
-    def test_empty_digest_is_recomputed_and_reported(self, monkeypatch, work_dir):
-        cfg, gh_output, _downloads, kernel_runs, smoke = self.run_bump(
-            monkeypatch, work_dir, self.config_text(digest="")
-        )
-
-        assert cfg.read_text(encoding="utf-8") == self.config_text()
-        assert gh_output.read_text(encoding="utf-8") == f"changed=true\ntag={self.TAG}\n"
-        assert kernel_runs == smoke == [self.PAYLOAD]
-        assert stat.S_IMODE(cfg.stat().st_mode) == 0o400
-        assert not list(work_dir.glob(".config.yaml.*")), "原子写入不得残留临时文件"
-
-    def test_drifted_digest_is_rejected(self, monkeypatch, work_dir):
-        text = self.config_text(digest="sha256:" + "0" * 64)
-        with pytest.raises(SystemExit) as exc:
-            self.run_bump(monkeypatch, work_dir, text)
-
-        assert exc.value.code == 1
-        assert (work_dir / "config.yaml").read_text(encoding="utf-8") == text
-        assert not (work_dir / "gh_output.txt").exists()
-
-    def test_new_tag_rewrites_both_pin_fields(self, monkeypatch, work_dir):
-        text = self.config_text(tag="v1.0.0", digest="sha256:" + "a" * 64)
-        cfg, gh_output, downloads, kernel_runs, smoke = self.run_bump(monkeypatch, work_dir, text)
-
-        assert cfg.read_text(encoding="utf-8") == self.config_text()
-        assert gh_output.read_text(encoding="utf-8") == f"changed=true\ntag={self.TAG}\n"
-        assert downloads == [f"https://example.com/mihomo-linux-amd64-{self.TAG}.gz"]
-        assert kernel_runs == smoke == [self.PAYLOAD]
-
-    @pytest.mark.parametrize("missing", ["asset", "digest"])
-    def test_same_tag_missing_requirements_fail_closed(self, missing, monkeypatch, work_dir):
-        text = self.config_text()
-        assets = [] if missing == "asset" else [asset(f"mihomo-linux-amd64-{self.TAG}.gz", digest="")]
-        with pytest.raises(SystemExit) as exc:
-            self.run_bump(monkeypatch, work_dir, text, assets=assets)
-
-        assert exc.value.code == 1
-        assert (work_dir / "config.yaml").read_text(encoding="utf-8") == text
-        assert not (work_dir / "gh_output.txt").exists()

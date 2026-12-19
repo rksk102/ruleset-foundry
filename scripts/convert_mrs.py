@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 import gzip
 import hashlib
@@ -5,7 +6,6 @@ import io
 import json
 import os
 import platform
-import re
 import stat
 import struct
 import subprocess
@@ -75,7 +75,7 @@ def ensure_kernel_platform():
     if not sys.platform.startswith("linux"):
         error(
             "  内核准备需要执行 Linux 版 mihomo（mihomo -v）做可运行性校验；"
-            "请在 Linux/WSL 上运行，或交给 CI 的 kernel-bump 工作流"
+            "请在 Linux/WSL 上运行，或交给 CI 和安全扫描工作流"
         )
         sys.exit(1)
     arch = current_kernel_arch()
@@ -304,24 +304,6 @@ def _verify_kernel(kernel_bin=None):
         return None
 
 
-def _atomic_write_text(path, text, mode=None):
-    path = Path(path)
-    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    temp_path = Path(temp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        if mode is not None:
-            with contextlib.suppress(OSError):
-                os.chmod(temp_path, mode)
-        os.replace(temp_path, path)
-        temp_path = None
-    finally:
-        if temp_path is not None:
-            with contextlib.suppress(OSError):
-                temp_path.unlink()
-
-
 def _release_asset(data, tag):
     if not isinstance(data, dict) or data.get("tag_name") != tag or not is_safe_component(tag):
         raise ValueError(f"Release tag 与目标版本 {tag!r} 不一致或无效")
@@ -421,14 +403,6 @@ def write_summary(stats, total_time):
         f.write("\n".join(markdown))
 
 
-def _set_config_field(text, key, value):
-    new_text, count = re.subn(rf'(\b{key}:)\s*(?:"[^"]*"|\S+)', rf'\1 "{value}"', text, flags=re.M)
-    if count != 1:
-        error(f"  config.yaml 中 {key} 命中 {count} 次，拒绝写入")
-        sys.exit(1)
-    return new_text
-
-
 def _smoke_convert(kernel_bin=None):
     kernel_bin = kernel_bin or KERNEL_BIN
     try:
@@ -457,55 +431,6 @@ def _smoke_convert(kernel_bin=None):
         sys.exit(1)
 
 
-def _config_pin_value(text, key):
-    match = re.search(rf'^[ \t]*{key}:[ \t]*(?:"([^"]*)"|(\S+))', text, flags=re.M)
-    if not match:
-        return None
-    raw = match.group(1) if match.group(1) is not None else match.group(2)
-    return raw.strip()
-
-
-def bump_config():
-    data = _fetch_latest_release_info(pinned="")
-    tag = data.get("tag_name", "")
-    if not is_safe_component(tag):
-        error(f"  远端 tag 不是安全组件名，拒绝写入: {tag!r}")
-        gh_error(f"远端 tag 不是安全组件名，拒绝写入: {tag!r}")
-        sys.exit(1)
-
-    cfg_path = Path("config.yaml")
-    text = cfg_path.read_text(encoding="utf-8")
-    cfg_mode = stat.S_IMODE(cfg_path.stat().st_mode)
-
-    try:
-        asset = _release_asset(data, tag)
-        digest = asset["digest"]
-        same_tag = _config_pin_value(text, "pinned_version") == tag
-        pinned_digest = _config_pin_value(text, "kernel_asset_digest")
-        if same_tag and pinned_digest and pinned_digest != digest:
-            raise ValueError(f"同 tag 资产摘要漂移：配置 {pinned_digest}，上游 {digest}，拒绝写入")
-        kernel_bin, archive = _kernel_cache_paths(digest)
-        execute = not (same_tag and pinned_digest == digest)
-        _prepare_kernel(archive, digest, kernel_bin, asset=asset, execute=execute)
-        if not execute:
-            info(f"  已是最新正式版 {tag} 且资产完整，无需更新")
-            return
-        _smoke_convert(str(kernel_bin))
-    except (OSError, EOFError, ValueError) as exc:
-        gh_error(f"内核钉扎更新失败: {exc}")
-        sys.exit(1)
-
-    text = _set_config_field(text, "pinned_version", tag)
-    text = _set_config_field(text, "kernel_asset_digest", digest)
-    _atomic_write_text(cfg_path, text, mode=cfg_mode)
-    info(f"  已更新 config.yaml: {tag} ({digest})")
-
-    output_file = os.environ.get("GITHUB_OUTPUT")
-    if output_file:
-        with open(output_file, "a", encoding="utf-8") as f:
-            f.write(f"changed=true\ntag={tag}\n")
-
-
 def ensure_products_anchored():
     for label, path in (("源目录", SRC_ROOT), ("输出目录", DST_ROOT)):
         if not is_repo_subdir(path):
@@ -516,20 +441,24 @@ def ensure_products_anchored():
 
 
 def main():
+    parser = argparse.ArgumentParser(description="转换 TXT 规则或验证固定 Mihomo 内核")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--print-kernel-hash", action="store_true")
+    mode.add_argument("--verify-current-kernel", action="store_true")
+    parser.add_argument("--force-download", action="store_true")
+    args = parser.parse_args()
+    if args.force_download and not args.verify_current_kernel:
+        parser.error("--force-download 需要 --verify-current-kernel")
     ensure_kernel_platform()
     ensure_config_usable()
 
-    if "--print-kernel-hash" in sys.argv:
+    if args.print_kernel_hash:
         print(get_latest_mihomo(execute=False))
         return
 
-    if "--verify-current-kernel" in sys.argv:
-        get_latest_mihomo(force_download="--force-download" in sys.argv)
+    if args.verify_current_kernel:
+        get_latest_mihomo(force_download=args.force_download)
         _smoke_convert()
-        return
-
-    if "--bump-config" in sys.argv:
-        bump_config()
         return
 
     start_time = time.time()
