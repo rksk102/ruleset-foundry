@@ -185,9 +185,9 @@ def verify_kernel_file(path, expected_sha):
     return actual
 
 
-def _fetch_latest_release_info(max_retries=3, pinned=None):
+def _fetch_latest_release_info(max_retries=3, pinned=None, repo_api=None):
     version = PINNED_VERSION if pinned is None else pinned
-    url = release_api_url(version, REPO_API)
+    url = release_api_url(version, repo_api or REPO_API)
     _require_https(url, "release API 地址")
     deadline = time.monotonic() + RELEASE_TOTAL_TIMEOUT
     last_err = None

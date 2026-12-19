@@ -261,7 +261,7 @@ def test_renovate_kernel_ci_binds_bot_identity_and_exact_commits(work_dir, inval
     }
     if invalid:
         env[invalid] = "unexpected"
-    for command in ("git", "python"):
+    for command in ("python",):
         fake = work_dir / command
         fake.write_text('#!/bin/bash\nprintf "%s\\n" "$0 $*" >> calls.txt\n', encoding="utf-8")
         fake.chmod(0o755)
@@ -276,11 +276,11 @@ def test_renovate_kernel_ci_binds_bot_identity_and_exact_commits(work_dir, inval
         assert not calls.exists()
     else:
         assert calls.read_text().splitlines() == [
-            f"{work_dir}/git fetch --no-tags --depth=1 origin {'a' * 40} {'b' * 40}",
-            f"{work_dir}/git diff --no-ext-diff --no-textconv --quiet HEAD {'b' * 40} -- config.yaml",
             f"{work_dir}/python scripts/kernel_pin.py --verify-pr --base-sha {'a' * 40} "
             f"--head-sha {'b' * 40} --head-branch renovate/mihomo-kernel",
         ]
+    checkout = next(item for item in job["steps"] if str(item.get("uses", "")).startswith("actions/checkout@"))
+    assert checkout["with"]["fetch-depth"] == 0
 
 
 @pytest.mark.parametrize(
@@ -322,8 +322,8 @@ def test_renovate_kernel_ci_tests_the_validated_head_config(work_dir, same_pin):
         config.write_text('mihomo:\n  pinned_version: "v2.0.0"\n', encoding="utf-8")
     _git(work_dir, "add", ".")
     _git(work_dir, "commit", "-qm", "tested")
-    step = next(item for item in load_workflow("ci.yml")["jobs"]["kernel-smoke"]["steps"]
-                if item.get("id") == "renovate-kernel")
+    step = _step(load_workflow("ci.yml")["jobs"]["kernel-smoke"], "核对受检内核配置与合并检出一致")
+    assert step["if"] == "steps.renovate-kernel.outputs.kernel_changed == 'true'"
     command = next(line for line in step["run"].splitlines() if line.startswith("git diff "))
     result = subprocess.run(
         ["bash", "-c", command], cwd=work_dir, capture_output=True, text=True,

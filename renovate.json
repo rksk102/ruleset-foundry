@@ -87,7 +87,7 @@
     {
       "matchManagers": ["github-actions"],
       "matchDepTypes": ["uses-with"],
-      "matchPackageNames": ["python"],
+      "matchPackageNames": ["actions/python-versions"],
       "allowedVersions": "/^3\\.14\\.\\d+$/"
     },
     {

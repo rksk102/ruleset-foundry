@@ -97,15 +97,10 @@ def _pin_field_spans(text):
 
 def _require_only_pin_text_changed(base_text, head_text):
     # YAML 语义比较无法区分锚点/别名与重复键的取值歧义，这里要求 pin 行以外的字节逐字保留，
-    # pin 行本身只允许字段值变化（键名、缩进与行尾注释必须原样）。
+    # pin 行本身只允许字段值变化（键名、位置、缩进与行尾注释必须原样）。
     base_spans = _pin_field_spans(base_text)
     head_spans = _pin_field_spans(head_text)
-    for key in _PIN_KEYS:
-        base_prefix, base_suffix = _pin_line_parts(base_text, base_spans[key], key)
-        head_prefix, head_suffix = _pin_line_parts(head_text, head_spans[key], key)
-        if base_prefix != head_prefix or base_suffix != head_suffix:
-            raise ValueError(f"config.yaml 的 {key} 行只允许字段值变化（键名、缩进与注释必须保持）")
-    if _text_without_pin_lines(base_text, base_spans) != _text_without_pin_lines(head_text, head_spans):
+    if _mask_pin_values(base_text, base_spans) != _mask_pin_values(head_text, head_spans):
         raise ValueError("config.yaml 在两个 pin 字段行以外发生了文本变化（含注释与格式），拒绝自动升级")
 
 
@@ -122,14 +117,12 @@ def _pin_line_parts(text, span, key):
     return prefix, suffix
 
 
-def _text_without_pin_lines(text, spans):
-    kept = []
-    prev = 0
-    for start, end in sorted(spans.values()):
-        kept.append(text[prev:start])
-        prev = end
-    kept.append(text[prev:])
-    return "".join(kept)
+def _mask_pin_values(text, spans):
+    masked = text
+    for key, (start, end) in sorted(spans.items(), key=lambda item: item[1][0], reverse=True):
+        prefix, suffix = _pin_line_parts(text, (start, end), key)
+        masked = masked[:start] + prefix + "<pin>" + suffix + masked[end:]
+    return masked
 
 
 def _verify_config_entry(sha):
@@ -177,6 +170,9 @@ def _parse_release_time(value, label):
 def _verify_upgrade_candidate(base_config, head_config):
     from convert_mrs import _fetch_latest_release_info, _release_asset
 
+    def fetch(pinned):
+        return _fetch_latest_release_info(pinned=pinned, max_retries=1, repo_api=_EXPECTED_REPO_API)
+
     base_meta = validate_metadata(*(base_config["mihomo"].get(key) for key in _PIN_KEYS))
     head_meta = validate_metadata(*(head_config["mihomo"].get(key) for key in _PIN_KEYS))
     base_version = _VERSION_RE.fullmatch(base_meta["pinned_version"])
@@ -192,7 +188,7 @@ def _verify_upgrade_candidate(base_config, head_config):
             raise ValueError(f"repo_api 不在自动升级允许范围: {config['mihomo'].get('repo_api')!r}")
 
     tag = head_meta["pinned_version"]
-    latest = _fetch_latest_release_info(pinned="", max_retries=1)
+    latest = fetch("")
     if not isinstance(latest, dict) or latest.get("tag_name") != tag:
         got = latest.get("tag_name") if isinstance(latest, dict) else None
         raise ValueError(f"候选 {tag} 不是实时正式 latest（当前 {got!r}）")
@@ -203,7 +199,7 @@ def _verify_upgrade_candidate(base_config, head_config):
         raise ValueError(
             f"候选 digest 与上游唯一 AMD64 资产不一致：配置 {head_meta['kernel_asset_digest']}，上游 {asset['digest']}"
         )
-    base_release = _fetch_latest_release_info(pinned=base_meta["pinned_version"], max_retries=1)
+    base_release = fetch(base_meta["pinned_version"])
     if not isinstance(base_release, dict) or base_release.get("tag_name") != base_meta["pinned_version"]:
         raise ValueError(f"基线 Release 与 {base_meta['pinned_version']} 不一致")
     base_time = _parse_release_time(base_release.get("published_at"), "基线 Release")
@@ -226,7 +222,11 @@ def verify_pr(base_sha, head_sha, head_branch):
     if not isinstance(head_branch, str) or not head_branch:
         raise ValueError("--head-branch 不能为空")
 
-    paths = _changed_paths(base_sha, head_sha)
+    # PR 自身的改动以共同祖先为基线；base 分支上的内核推进不应算作该 PR 的变更。
+    merge_base = _git("merge-base", base_sha, head_sha).decode().strip()
+    if not _SHA_RE.fullmatch(merge_base):
+        raise ValueError("无法确定 base 与 head 的共同祖先")
+    paths = _changed_paths(merge_base, head_sha)
     kernel_branch = head_branch == _KERNEL_BRANCH_PREFIX or head_branch.startswith(_KERNEL_BRANCH_PREFIX + "-")
     if _CONFIG_PATH not in paths:
         if kernel_branch:
@@ -237,19 +237,21 @@ def verify_pr(base_sha, head_sha, head_branch):
 
     _verify_config_entry(base_sha)
     _verify_config_entry(head_sha)
+    ancestor_text = _git_show_text(merge_base, _CONFIG_PATH)
     base_text = _git_show_text(base_sha, _CONFIG_PATH)
     head_text = _git_show_text(head_sha, _CONFIG_PATH)
-    _require_only_pin_text_changed(base_text, head_text)
+    _require_only_pin_text_changed(ancestor_text, head_text)
     base_config = _read_yaml_text(base_text)
     head_config = _read_yaml_text(head_text)
-    expected = copy.deepcopy(base_config)
+    ancestor_config = _read_yaml_text(ancestor_text)
+    expected = copy.deepcopy(ancestor_config)
     expected["mihomo"].update({key: head_config["mihomo"].get(key) for key in _PIN_KEYS})
     if head_config != expected:
         raise ValueError(f"内核 PR 只允许修改 {_CONFIG_PATH} 的 {' 与 '.join(_PIN_KEYS)} 字段")
     head_meta = validate_metadata(*(head_config["mihomo"].get(key) for key in _PIN_KEYS))
-    base_meta = validate_metadata(*(base_config["mihomo"].get(key) for key in _PIN_KEYS))
-    if head_meta == base_meta:
+    if head_meta == validate_metadata(*(ancestor_config["mihomo"].get(key) for key in _PIN_KEYS)):
         raise ValueError("涉及 config.yaml 的 PR 必须构成内核升级（pin 字段无变化）")
+    validate_metadata(*(base_config["mihomo"].get(key) for key in _PIN_KEYS))
     _verify_upgrade_candidate(base_config, head_config)
     return True
 

@@ -100,7 +100,8 @@ class FakeReleaseApi:
         }
         self.base_time = base_time
 
-    def fetch(self, max_retries=3, pinned=None):
+    def fetch(self, max_retries=3, pinned=None, repo_api=None):
+        assert repo_api == "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
         self.calls.append(pinned)
         if not pinned:
             return self.latest
@@ -346,15 +347,39 @@ def test_verify_pr_rejects_executable_mode_change(pr_repo, monkeypatch, capsys):
 
 
 def test_verify_pr_rejects_symlink_type_change(pr_repo, monkeypatch, capsys):
-    head = pr_repo.commit({"config.yaml": UPGRADED})
+    (pr_repo.root / "target.yaml").write_text(CONFIG, encoding="utf-8")
+    _git(pr_repo.root, "add", "target.yaml")
+    _git(pr_repo.root, "commit", "-qm", "link target")
+    base = _git(pr_repo.root, "rev-parse", "HEAD").decode().strip()
     (pr_repo.root / "config.yaml").unlink()
-    (pr_repo.root / "config.yaml").symlink_to("renamed.yaml")
-    (pr_repo.root / "renamed.yaml").write_text(UPGRADED, encoding="utf-8")
-    _git(pr_repo.root, "add", "-A")
-    _git(pr_repo.root, "commit", "-qm", "mode change")
+    (pr_repo.root / "config.yaml").symlink_to("target.yaml")
+    _git(pr_repo.root, "add", "config.yaml")
+    _git(pr_repo.root, "commit", "-qm", "symlink")
     head = _git(pr_repo.root, "rev-parse", "HEAD").decode().strip()
 
-    verify_failure(monkeypatch, capsys, pr_repo, head, match="只允许修改 config.yaml")
+    verify_failure(monkeypatch, capsys, pr_repo, head, base=base, match="100644")
+
+
+def test_verify_pr_ignores_dependency_pr_after_main_kernel_upgrade(pr_repo, monkeypatch):
+    _git(pr_repo.root, "switch", "-qc", "renovate/python-dependencies")
+    head = pr_repo.commit({"uv.lock": "lock\n"})
+    _git(pr_repo.root, "switch", "-q", "main")
+    moved_base = pr_repo.commit({"config.yaml": UPGRADED})
+    output = output_file(pr_repo, monkeypatch)
+
+    run_verify(monkeypatch, pr_repo, head, base=moved_base, branch="renovate/python-dependencies")
+
+    assert output.read_text(encoding="utf-8").splitlines() == ["kernel_changed=false"]
+
+
+def test_verify_pr_rejects_swapped_pin_lines(pr_repo, monkeypatch, capsys):
+    version_line = next(line for line in UPGRADED.splitlines() if line.strip().startswith("pinned_version:"))
+    digest_line = next(line for line in UPGRADED.splitlines() if line.strip().startswith("kernel_asset_digest:"))
+    swapped = UPGRADED.replace(
+        version_line + "\n" + digest_line, digest_line + "\n" + version_line
+    )
+    head = pr_repo.commit({"config.yaml": swapped})
+    verify_failure(monkeypatch, capsys, pr_repo, head, match="文本变化")
 
 
 @pytest.mark.parametrize("bad_sha", ["z" * 40, "a" * 39, "A" * 40, None])
@@ -390,15 +415,11 @@ def test_verify_pr_cli_uses_caller_checkout_not_script_repo(tmp_path):
     _git(root, "add", "uv.lock")
     _git(root, "commit", "-qm", "dep")
     head = _git(root, "rev-parse", "HEAD").decode().strip()
-    scripts = root / "scripts"
-    scripts.mkdir()
-    for filename in ("kernel_pin.py", "utils.py", "config_loader.py", "convert_mrs.py", "logger.py", "mrs_format.py"):
-        shutil.copyfile(REPO / "scripts" / filename, scripts / filename)
     output = tmp_path / "github-output.txt"
 
     result = subprocess.run(
         [
-            sys.executable, str(scripts / "kernel_pin.py"), "--verify-pr",
+            sys.executable, str(REPO / "scripts" / "kernel_pin.py"), "--verify-pr",
             "--base-sha", base, "--head-sha", head, "--head-branch", "renovate/python-dependencies",
         ],
         cwd=root, capture_output=True, text=True, timeout=30,

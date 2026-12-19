@@ -1110,13 +1110,19 @@ class TestSmokeConvert:
     @pytest.mark.parametrize("behavior", ["domain", "ipcidr"])
     def test_structurally_valid_unrelated_rules_are_rejected(self, monkeypatch, work_dir, behavior):
         self.prepare(monkeypatch, work_dir)
+        substitutes = {
+            "domain": "smoke-test.com\n+.example.net\n",
+            "ipcidr": "1.1.1.0/24\n172.16.0.0/12\n2001:db8:1::/48\n",
+        }
 
         def fake_run(cmd, **_kwargs):
             rules = Path(cmd[-2]).read_text().splitlines()
             if cmd[2] == behavior:
-                Path(cmd[-1]).write_bytes(valid_mrs_bytes(cmd[2]))
+                encoder = domain_mrs_bytes if behavior == "domain" else ipcidr_mrs_bytes
+                Path(cmd[-1]).write_bytes(encoder(substitutes[behavior].splitlines()))
             else:
-                Path(cmd[-1]).write_bytes(domain_mrs_bytes(rules))
+                encoder = domain_mrs_bytes if cmd[2] == "domain" else ipcidr_mrs_bytes
+                Path(cmd[-1]).write_bytes(encoder(rules))
 
         monkeypatch.setattr(convert_mrs.subprocess, "run", fake_run)
 

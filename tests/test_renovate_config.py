@@ -47,6 +47,7 @@ class TestObservationSafety:
 
     def test_no_automerge_anywhere(self):
         assert RENOVATE["automerge"] is False
+        assert kernel_rule()["automerge"] is False
         rules_with_automerge = [r for r in RENOVATE["packageRules"] if "automerge" in r]
         assert rules_with_automerge, "内核规则必须显式保持 automerge=false，防止后续全局放开时被动继承"
         assert all(r["automerge"] is False for r in rules_with_automerge)
@@ -108,7 +109,8 @@ class TestDependencyScope:
     def test_setup_python_limited_to_current_minor(self):
         rule = next(r for r in RENOVATE["packageRules"] if "allowedVersions" in r)
         assert rule["matchDepTypes"] == ["uses-with"]
-        assert rule["matchPackageNames"] == ["python"]
+        # setup-python 的 uses-with 依赖以仓库名作为 packageName，depName 才是 python。
+        assert rule["matchPackageNames"] == ["actions/python-versions"]
         pattern = re.compile(rule["allowedVersions"].strip("/"))
         action = yaml.safe_load(
             (REPO / ".github" / "actions" / "setup-python-env" / "action.yml").read_text(encoding="utf-8")

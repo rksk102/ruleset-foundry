@@ -214,6 +214,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          # 内核准入需要 base/head 的共同祖先与两侧提交对象；完整历史避免额外抓取 PR SHA。
+          fetch-depth: 0
       - name: 安装 Python 环境
         uses: ./.github/actions/setup-python-env
         with:
@@ -242,10 +244,13 @@ jobs:
             echo "::error::Renovate PR 缺少有效 base/head SHA"
             exit 1
           fi
-          git fetch --no-tags --depth=1 origin "$BASE_SHA" "$HEAD_SHA"
-          git diff --no-ext-diff --no-textconv --quiet HEAD "$HEAD_SHA" -- config.yaml
           python scripts/kernel_pin.py --verify-pr \
             --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" --head-branch "$HEAD_BRANCH"
+      - name: 核对受检内核配置与合并检出一致
+        if: steps.renovate-kernel.outputs.kernel_changed == 'true'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: git diff --no-ext-diff --no-textconv --quiet HEAD "$HEAD_SHA" -- config.yaml
       - name: 计算内核缓存键
         id: kernel-key
         env:
