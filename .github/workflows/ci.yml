@@ -188,7 +188,7 @@ jobs:
         with:
           persist-credentials: false
       - name: actionlint
-        uses: docker://rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667  # v1.7.12
+        uses: docker://rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
         with:
           args: -color
 
@@ -214,10 +214,43 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          # 内核准入需要 base/head 的共同祖先与两侧提交对象；完整历史避免额外抓取 PR SHA。
+          fetch-depth: 0
       - name: 安装 Python 环境
         uses: ./.github/actions/setup-python-env
         with:
           runtime-only: 'true'
+      - name: 验证 Renovate 内核更新范围和上游版本
+        id: renovate-kernel
+        if: github.event_name == 'pull_request' && (github.event.pull_request.user.id == 29139614 || github.event.pull_request.user.login == 'renovate[bot]')
+        env:
+          PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
+          PR_AUTHOR_LOGIN: ${{ github.event.pull_request.user.login }}
+          PR_AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$PR_AUTHOR_ID" != "29139614" || "$PR_AUTHOR_LOGIN" != "renovate[bot]" ||
+                "$PR_AUTHOR_TYPE" != "Bot" || "$HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" ||
+                "$BASE_BRANCH" != "main" ]]; then
+            echo "::error::Renovate PR 身份、仓库或目标分支不匹配"
+            exit 1
+          fi
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Renovate PR 缺少有效 base/head SHA"
+            exit 1
+          fi
+          python scripts/kernel_pin.py --verify-pr \
+            --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" --head-branch "$HEAD_BRANCH"
+      - name: 核对受检内核配置与合并检出一致
+        if: steps.renovate-kernel.outputs.kernel_changed == 'true'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: git diff --no-ext-diff --no-textconv --quiet HEAD "$HEAD_SHA" -- config.yaml
       - name: 计算内核缓存键
         id: kernel-key
         env:
@@ -227,42 +260,37 @@ jobs:
           python - <<'PY' >> "$GITHUB_OUTPUT"
           import hashlib
           from config_loader import get
-          from convert_mrs import current_kernel_arch
+          from convert_mrs import _kernel_cache_paths
 
           raw = "|".join(
               str(get("mihomo", key, default=""))
-              for key in ("pinned_version", "kernel_sha256", "kernel_sha256_arm64")
+              for key in ("pinned_version", "kernel_asset_digest")
           )
           print("key=" + hashlib.sha256(raw.encode("utf-8")).hexdigest())
-          print("path=" + get("mihomo", "kernel_cache_path", default=".cache/mihomo-kernel"))
-          print("arch=" + current_kernel_arch())
+          print("path=" + str(_kernel_cache_paths(get("mihomo", "kernel_asset_digest"))[1]))
           PY
       - name: 恢复 Mihomo 内核缓存
         id: kernel-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ steps.kernel-key.outputs.path }}
-          key: mihomo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.kernel-key.outputs.key }}
-          restore-keys: |
-            mihomo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.kernel-key.outputs.key }}-
-            mihomo-${{ runner.os }}-${{ runner.arch }}-${{ steps.kernel-key.outputs.key }}
-            mihomo-v2-${{ runner.os }}-${{ runner.arch }}-
+          key: mihomo-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.kernel-key.outputs.key }}
       - name: 校验当前内核可运行
         env:
           PYTHONPATH: ${{ github.workspace }}/scripts
-        run: python scripts/convert_mrs.py --verify-current-kernel
-      - name: 用缓存内核转换最小 ipcidr 输入
-        env:
-          KERNEL: ${{ steps.kernel-key.outputs.path }}/${{ steps.kernel-key.outputs.arch }}/mihomo
+          KERNEL_CHANGED: ${{ steps.renovate-kernel.outputs.kernel_changed }}
+          RENOVATE_VALIDATION: ${{ steps.renovate-kernel.outcome }}
         run: |
           set -euo pipefail
-          TMP_DIR="${RUNNER_TEMP}/kernel-smoke"
-          rm -rf "$TMP_DIR"
-          mkdir -p "$TMP_DIR"
-          printf '1.1.1.0/24\n172.16.0.0/12\n' > "$TMP_DIR/ipcidr.txt"
-          "$KERNEL" convert-ruleset ipcidr text "$TMP_DIR/ipcidr.txt" "$TMP_DIR/ipcidr.mrs"
-          test -s "$TMP_DIR/ipcidr.mrs"
-          echo "OK: ipcidr 转换产物非空（$(stat -c%s "$TMP_DIR/ipcidr.mrs") 字节）"
+          args=(--verify-current-kernel)
+          if [ "$RENOVATE_VALIDATION" = "success" ] && [[ "$KERNEL_CHANGED" != "true" && "$KERNEL_CHANGED" != "false" ]]; then
+            echo "::error::Renovate 内核校验缺少有效变更结果"
+            exit 1
+          fi
+          if [ "$KERNEL_CHANGED" = "true" ]; then
+            args+=(--force-download)
+          fi
+          python scripts/convert_mrs.py "${args[@]}"
 
   codeql-actions:
     name: "Analyze (actions)"
@@ -310,3 +338,56 @@ jobs:
       - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec  # v5.0.1
         with:
           fail-on-severity: high
+
+  ci-complete:
+    name: "CI 完整性检查"
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    if: always() && github.event_name == 'pull_request'
+    needs: [no-generated-artifacts, lint, workflows-lint, test, kernel-smoke, codeql-actions, codeql-python, dependency-review]
+    permissions:
+      actions: read
+    steps:
+      - name: 核对当前 CI attempt 的全部必需作业
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          required = {
+              "no-generated-artifacts": "禁止提交生成产物",
+              "lint": "lint",
+              "workflows-lint": "工作流静态检查",
+              "test": "test",
+              "kernel-smoke": "内核冒烟",
+              "codeql-actions": "Analyze (actions)",
+              "codeql-python": "Analyze (python)",
+              "dependency-review": "依赖审查",
+          }
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          if set(needs) != set(required) or any(job["result"] != "success" for job in needs.values()):
+              raise SystemExit("CI 必需作业未全部成功")
+          run_id = int(os.environ["GITHUB_RUN_ID"])
+          attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+          head = os.environ["PR_HEAD"]
+          endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
+          pages = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp", endpoint], text=True))
+          all_jobs = [job for page in pages for job in page["jobs"]]
+          if not pages or any(page["total_count"] != len(all_jobs) for page in pages):
+              raise SystemExit("当前 CI attempt 作业列表不完整")
+          jobs = [job for job in all_jobs if job["name"] != "CI 完整性检查"]
+          if sorted(job["name"] for job in jobs) != sorted(required.values()):
+              raise SystemExit("当前 CI attempt 缺少必需作业或存在重复作业")
+          if not head or any(
+              job["run_id"] != run_id or job["run_attempt"] != attempt or job["head_sha"] != head
+              or job["status"] != "completed" or job["conclusion"] != "success"
+              for job in jobs
+          ):
+              raise SystemExit("当前 CI attempt 作业未全部通过来源及状态核验")
+          PY

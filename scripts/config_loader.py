@@ -52,8 +52,7 @@ _TYPES = {
     ("mihomo", "kernel_cache_path"): str,
     ("mihomo", "repo_api"): str,
     ("mihomo", "pinned_version"): str,
-    ("mihomo", "kernel_sha256"): str,
-    ("mihomo", "kernel_sha256_arm64"): str,
+    ("mihomo", "kernel_asset_digest"): str,
 }
 
 _POSITIVE_INTS = {
@@ -73,7 +72,7 @@ _RATIOS = {
 
 CONFLICT_POLICIES = ("ignore", "warn", "fail")
 QUICKSTART_STRATEGIES = ("block", "direct", "policy")
-_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+KERNEL_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 
 _PATH_KEYS = {
     ("paths", "sources_file"),
@@ -134,8 +133,7 @@ def _defaults():
             "kernel_cache_path": ".cache/mihomo-kernel",
             "repo_api": "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest",
             "pinned_version": "",
-            "kernel_sha256": "",
-            "kernel_sha256_arm64": "",
+            "kernel_asset_digest": "",
         },
     }
 
@@ -201,11 +199,11 @@ def _validate_scalar(section, key, value):
         if parts.scheme != "https" or not parts.hostname:
             raise ConfigError(f"mihomo.repo_api 必须为 https:// 且包含有效主机名: {value!r}")
     if (
-        (section, key) in (("mihomo", "kernel_sha256"), ("mihomo", "kernel_sha256_arm64"))
+        (section, key) == ("mihomo", "kernel_asset_digest")
         and value
-        and not _SHA256_RE.fullmatch(value)
+        and not KERNEL_DIGEST_RE.fullmatch(value)
     ):
-        raise ConfigError(f"{section}.{key} 必须为 64 位十六进制字符串，实际 {value!r}")
+        raise ConfigError(f"{section}.{key} 必须为 sha256: 加 64 位小写十六进制字符，实际 {value!r}")
     if (section, key) == ("mihomo", "pinned_version") and value and not is_safe_component(value):
         raise ConfigError(
             f"mihomo.pinned_version 必须为安全版本标识（[A-Za-z0-9._-]，不得含 '..' 或路径分隔符）: {value!r}"

@@ -65,5 +65,4 @@ mihomo:
   kernel_cache_path: ".cache/mihomo-kernel"
   repo_api: "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
   pinned_version: "v1.19.35"
-  kernel_sha256: "0f3f476f9d3ae85bc8f95fe397af7ab822a1c4548a66a2e60d5de176d0c92f4a"
-  kernel_sha256_arm64: "482a2c247334e892356598d956d492067d100cc7cc874145b0e0c96e4529db13"
+  kernel_asset_digest: "sha256:1230ba33f77f9da3a79583a4ebaacf12c4fb61884a4e9f178e96ced3f685f72a"

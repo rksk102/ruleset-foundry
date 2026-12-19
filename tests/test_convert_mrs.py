@@ -1,4 +1,6 @@
+import gzip
 import hashlib
+import io
 import os
 import stat
 import subprocess
@@ -8,7 +10,7 @@ from pathlib import Path
 import config_loader
 import convert_mrs
 import pytest
-from support import valid_mrs_bytes
+from support import domain_mrs_bytes, ipcidr_mrs_bytes, valid_mrs_bytes
 
 API_LATEST = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
 
@@ -127,7 +129,7 @@ class TestHttpsRedirectHandler:
 class TestKernelArchitecture:
     @pytest.mark.parametrize(
         "machine, expected",
-        [("x86_64", "amd64"), ("AMD64", "amd64"), ("aarch64", "arm64"), ("ARM64", "arm64")],
+        [("x86_64", "amd64"), ("AMD64", "amd64"), ("aarch64", None), ("ARM64", None)],
     )
     def test_machine_names_are_normalized(self, machine, expected):
         assert convert_mrs.normalize_kernel_arch(machine) == expected
@@ -136,21 +138,22 @@ class TestKernelArchitecture:
         assert convert_mrs.normalize_kernel_arch("riscv64") is None
 
     def test_asset_name_encodes_architecture(self):
-        assert convert_mrs.expected_kernel_asset_name("v1.19.32", "amd64") == "mihomo-linux-amd64-v1.19.32.gz"
-        assert convert_mrs.expected_kernel_asset_name("v1.19.32", "arm64") == "mihomo-linux-arm64-v1.19.32.gz"
+        assert convert_mrs.expected_kernel_asset_name("v1.19.32") == "mihomo-linux-amd64-v1.19.32.gz"
 
-    def test_arm64_asset_is_selected(self):
+    def test_amd64_asset_is_selected_instead_of_arm64(self):
         assets = [
             asset("mihomo-linux-amd64-v1.19.32.gz"),
             asset("mihomo-linux-arm64-v1.19.32.gz"),
         ]
-        got = convert_mrs.select_kernel_asset(assets, "v1.19.32", "arm64")
-        assert got["name"] == "mihomo-linux-arm64-v1.19.32.gz"
+        got = convert_mrs.select_kernel_asset(assets, "v1.19.32")
+        assert got["name"] == "mihomo-linux-amd64-v1.19.32.gz"
 
-    def test_linux_arm64_is_supported(self, monkeypatch):
+    def test_linux_arm64_is_rejected(self, monkeypatch):
         monkeypatch.setattr(convert_mrs.sys, "platform", "linux")
         monkeypatch.setattr(convert_mrs.platform, "machine", lambda: "aarch64")
-        convert_mrs.ensure_kernel_platform()
+        with pytest.raises(SystemExit) as exc:
+            convert_mrs.ensure_kernel_platform()
+        assert exc.value.code == 1
 
     def test_unsupported_linux_architecture_fails_before_download(self, monkeypatch):
         monkeypatch.setattr(convert_mrs.sys, "platform", "linux")
@@ -159,22 +162,18 @@ class TestKernelArchitecture:
             convert_mrs.ensure_kernel_platform()
         assert exc.value.code == 1
 
-    def test_kernel_hash_key_keeps_amd64_compatibility(self):
-        assert convert_mrs.kernel_sha_key("amd64") == "kernel_sha256"
-        assert convert_mrs.kernel_sha_key("arm64") == "kernel_sha256_arm64"
-
     def test_verify_current_kernel_runs_version_and_smoke_checks(self, monkeypatch, work_dir):
         calls = []
         monkeypatch.setattr(convert_mrs, "ensure_kernel_platform", lambda: None)
         monkeypatch.setattr(convert_mrs, "ensure_config_usable", lambda: None)
-        monkeypatch.setattr(convert_mrs, "get_latest_mihomo", lambda: calls.append("load"))
+        monkeypatch.setattr(convert_mrs, "get_latest_mihomo", lambda **kwargs: calls.append("load"))
         monkeypatch.setattr(convert_mrs, "_verify_kernel", lambda *a, **k: calls.append("version") or "Mihomo")
         monkeypatch.setattr(convert_mrs, "_smoke_convert", lambda *a, **k: calls.append("smoke"))
         monkeypatch.setattr(convert_mrs.sys, "argv", ["convert_mrs.py", "--verify-current-kernel"])
 
         convert_mrs.main()
 
-        assert calls == ["load", "version", "smoke"]
+        assert calls == ["load", "smoke"]
 
 
 class TestSelectKernelAsset:
@@ -269,7 +268,9 @@ class TestDownloadKernelDigest:
         monkeypatch.setattr(convert_mrs, "_open_url", lambda req, timeout=None: FakeResp(payload))
         monkeypatch.setattr(convert_mrs, "KERNEL_BIN", str(target))
         try:
-            convert_mrs._download_kernel(request_url, expected_digest=expected_digest, max_retries=1)
+            convert_mrs._download_kernel(
+                request_url, expected_digest=expected_digest, max_retries=1, output_path=target
+            )
             return True, target.read_bytes() if target.exists() else None
         except Exception as e:
             return False, e
@@ -278,9 +279,9 @@ class TestDownloadKernelDigest:
         import hashlib
 
         payload = self._payload()
-        ok, data = self._run(monkeypatch, work_dir, "sha256:" + hashlib.sha256(payload).hexdigest())
+        ok, data = self._run(monkeypatch, work_dir, "sha256:" + hashlib.sha256(payload).hexdigest(), payload=payload)
         assert ok is True
-        assert data == b"ELF-BODY-CONTENT"
+        assert data == payload
 
     def test_http_response_url_is_rejected(self, work_dir, monkeypatch):
         ok, err = self._run(
@@ -472,15 +473,16 @@ class TestNetworkTotalDeadline:
 class TestVerifyKernelRequireSha:
     def test_missing_sha_rejected_when_required(self, work_dir):
         target = work_dir / "kernel"
-        target.write_bytes(b"\x7fELF" + b"\x00" * 32)
-        with pytest.raises(ValueError, match="缺少 kernel_sha256"):
-            convert_mrs.verify_kernel_file(str(target), "", require_sha=True)
+        target.write_bytes(elf_binary(0x3E))
+        with pytest.raises(ValueError, match="缺少可信解压 SHA-256"):
+            convert_mrs.verify_kernel_file(str(target), "")
 
-    def test_missing_sha_allowed_when_not_required(self, work_dir):
+    def test_matching_sha_is_accepted(self, work_dir):
         target = work_dir / "kernel"
-        target.write_bytes(b"\x7fELF" + b"\x00" * 32)
-        actual = convert_mrs.verify_kernel_file(str(target), "", require_sha=False)
-        assert len(actual) == 64
+        payload = elf_binary(0x3E)
+        target.write_bytes(payload)
+        expected = hashlib.sha256(payload).hexdigest()
+        assert convert_mrs.verify_kernel_file(str(target), expected) == expected
 
     def test_wrong_magic_rejected(self, work_dir):
         target = work_dir / "kernel"
@@ -490,7 +492,7 @@ class TestVerifyKernelRequireSha:
 
     def test_sha_mismatch_rejected(self, work_dir):
         target = work_dir / "kernel"
-        target.write_bytes(b"\x7fELF" + b"\x00" * 32)
+        target.write_bytes(elf_binary(0x3E))
         with pytest.raises(ValueError, match="哈希不匹配"):
             convert_mrs.verify_kernel_file(str(target), "0" * 64)
 
@@ -500,13 +502,13 @@ class TestVerifyKernelArchitecture:
         target = work_dir / "kernel"
         target.write_bytes(elf_binary(0xB7))
         with pytest.raises(ValueError, match="架构"):
-            convert_mrs.verify_kernel_file(str(target), "", expected_arch="amd64", require_sha=False)
+            convert_mrs.verify_kernel_file(str(target), hashlib.sha256(target.read_bytes()).hexdigest())
 
-    def test_expected_arch_match_accepted(self, work_dir):
+    def test_truncated_elf_header_rejected(self, work_dir):
         target = work_dir / "kernel"
-        target.write_bytes(elf_binary(0xB7))
-        actual = convert_mrs.verify_kernel_file(str(target), "", expected_arch="arm64", require_sha=False)
-        assert len(actual) == 64
+        target.write_bytes(b"\x7fELF")
+        with pytest.raises(ValueError, match="ELF 头不完整"):
+            convert_mrs.verify_kernel_file(target, hashlib.sha256(target.read_bytes()).hexdigest())
 
 
 class TestSetConfigField:
@@ -591,7 +593,7 @@ class TestBumpConfig:
         convert_mrs.bump_config()
         return cfg.read_text(encoding="utf-8")
 
-    def test_same_tag_must_still_verify_dual_arch_assets(self, monkeypatch, work_dir):
+    def test_same_tag_must_still_verify_asset(self, monkeypatch, work_dir):
         text = 'mihomo:\n  pinned_version: "v9.9.9"\n'
         with pytest.raises(SystemExit) as exc:
             self.run_with(monkeypatch, work_dir, "v9.9.9", [], text)
@@ -613,8 +615,7 @@ class TestBumpConfigExactAsset:
     CONFIG = (
         "mihomo:\n"
         '  pinned_version: "v1.0.0"\n'
-        '  kernel_sha256: "' + "a" * 64 + '"\n'
-        '  kernel_sha256_arm64: "' + "b" * 64 + '"\n'
+        '  kernel_asset_digest: "sha256:' + "a" * 64 + '"\n'
     )
 
     def _bump(self, monkeypatch, work_dir, tag, assets):
@@ -639,17 +640,17 @@ class TestBumpConfigExactAsset:
     def test_selection_receives_the_target_tag(self, monkeypatch, work_dir):
         seen = {}
 
-        def fake_select(assets, tag_name, arch="amd64"):
-            seen.setdefault("calls", []).append((tag_name, arch))
+        def fake_select(assets, tag_name):
+            seen.setdefault("calls", []).append(tag_name)
             return None
 
         monkeypatch.setattr(convert_mrs, "select_kernel_asset", fake_select)
         with pytest.raises(SystemExit):
             self._bump(monkeypatch, work_dir, "v9.9.9", [asset("mihomo-linux-amd64-v9.9.9.gz")])
-        assert seen == {"calls": [("v9.9.9", "amd64")]}
+        assert seen == {"calls": ["v9.9.9"]}
 
-    def test_dual_bump_requires_arm64_asset(self, monkeypatch, work_dir):
-        assets = [asset("mihomo-linux-amd64-v9.9.9.gz")]
+    def test_bump_rejects_arm64_only_release(self, monkeypatch, work_dir):
+        assets = [asset("mihomo-linux-arm64-v9.9.9.gz")]
         downloads = []
         monkeypatch.setattr(convert_mrs, "_download_kernel", lambda *a, **k: downloads.append(a))
         with pytest.raises(SystemExit) as exc:
@@ -765,7 +766,7 @@ class TestBumpQueriesLatest:
         monkeypatch.setattr(convert_mrs.time, "sleep", lambda _s: None)
         monkeypatch.chdir(work_dir)
         (work_dir / "config.yaml").write_text(
-            'mihomo:\n  pinned_version: "v1.19.30"\n  kernel_sha256: "00"\n', encoding="utf-8"
+            'mihomo:\n  pinned_version: "v1.19.30"\n  kernel_asset_digest: ""\n', encoding="utf-8"
         )
         with pytest.raises(RuntimeError):
             convert_mrs.bump_config()
@@ -775,346 +776,200 @@ class TestBumpQueriesLatest:
 
 
 class TestGetLatestMihomo:
-    def setup_kernel(self, monkeypatch, work_dir, *, cached_version=None):
-        cache = work_dir / "kernel"
-        bin_path = cache / "amd64" / "mihomo"
-        version_file = cache / "amd64" / "version.txt"
-        monkeypatch.setattr(convert_mrs, "KERNEL_CACHE_DIR", cache)
-        monkeypatch.setattr(convert_mrs, "KERNEL_BIN", str(bin_path))
-        monkeypatch.setattr(convert_mrs, "VERSION_FILE", version_file)
-        monkeypatch.setattr(convert_mrs, "EXPECTED_SHA", "a" * 64)
-        monkeypatch.setattr(convert_mrs, "PINNED_VERSION", "v1.2.3")
-        monkeypatch.setattr(convert_mrs, "current_kernel_arch", lambda: "amd64")
-        for name in ("info", "warning", "error", "group_start", "group_end"):
-            monkeypatch.setattr(convert_mrs, name, lambda *a, **k: None)
-        bin_path.parent.mkdir(parents=True, exist_ok=True)
-        if cached_version is not None:
-            version_file.write_text(cached_version, encoding="utf-8")
-            bin_path.write_bytes(b"\x7fELF")
-        return bin_path, version_file
+    PAYLOAD = elf_binary(0x3E)
+    ARCHIVE = gzip.compress(PAYLOAD, mtime=0)
+    DIGEST = "sha256:" + hashlib.sha256(ARCHIVE).hexdigest()
 
-    def test_cache_paths_are_isolated_by_architecture(self, monkeypatch, work_dir):
+    def setup_kernel(self, monkeypatch, work_dir, *, cached=False):
         monkeypatch.setattr(convert_mrs, "KERNEL_CACHE_DIR", work_dir / "kernel")
-        amd64_bin, amd64_version = convert_mrs._kernel_cache_paths("amd64")
-        arm64_bin, arm64_version = convert_mrs._kernel_cache_paths("arm64")
-        assert amd64_bin == work_dir / "kernel" / "amd64" / "mihomo"
-        assert arm64_bin == work_dir / "kernel" / "arm64" / "mihomo"
-        assert amd64_version == work_dir / "kernel" / "amd64" / "version.txt"
-        assert arm64_version == work_dir / "kernel" / "arm64" / "version.txt"
+        monkeypatch.setattr(convert_mrs, "EXPECTED_DIGEST", self.DIGEST)
+        monkeypatch.setattr(convert_mrs, "PINNED_VERSION", "v1.2.3")
+        monkeypatch.setattr(convert_mrs, "KERNEL_BIN", str(work_dir / "unused"))
+        bin_path, archive = convert_mrs._kernel_cache_paths(self.DIGEST)
+        bin_path.parent.mkdir(parents=True)
+        if cached:
+            archive.write_bytes(self.ARCHIVE)
+        self.executed = []
+        self.requests = []
 
-    def test_legacy_cache_is_migrated_and_reused_without_download(self, monkeypatch, work_dir):
-        bin_path, version_file = self.setup_kernel(monkeypatch, work_dir)
-        cache = work_dir / "kernel"
-        legacy_bin = cache / "mihomo"
-        legacy_version = cache / "version.txt"
-        payload = elf_binary(0x3E)
-        legacy_bin.write_bytes(payload)
-        legacy_bin.chmod(0o755)
-        legacy_version.write_text("v1.2.3", encoding="utf-8")
-        monkeypatch.setattr(convert_mrs, "EXPECTED_SHA", hashlib.sha256(payload).hexdigest())
-        monkeypatch.setattr(convert_mrs, "_verify_kernel", lambda *a: "Mihomo Meta v1.2.3")
+        def run_kernel(candidate):
+            self.executed.append(Path(candidate).read_bytes())
+            return "Mihomo Meta v1.2.3"
 
-        def unexpected_fetch(*_a, **_k):
-            raise AssertionError("有效旧缓存迁移后不应访问网络")
+        def open_url(request, timeout=None):
+            self.requests.append(request.full_url)
+            if request.full_url.endswith("/tags/v1.2.3"):
+                return io.BytesIO(convert_mrs.json.dumps(self.release()).encode())
+            return io.BytesIO(self.ARCHIVE)
 
-        monkeypatch.setattr(convert_mrs, "_fetch_latest_release_info", unexpected_fetch)
-        convert_mrs.get_latest_mihomo()
+        monkeypatch.setattr(convert_mrs, "_verify_kernel", run_kernel)
+        monkeypatch.setattr(convert_mrs, "_open_url", open_url)
+        monkeypatch.setattr(convert_mrs.time, "sleep", lambda *_: None)
+        return bin_path, archive
 
-        assert bin_path.read_bytes() == payload
-        assert version_file.read_text(encoding="utf-8") == "v1.2.3"
-        assert legacy_bin.read_bytes() == payload
-        assert bin_path.stat().st_mode == legacy_bin.stat().st_mode
+    def release(self):
+        return {"tag_name": "v1.2.3", "assets": [asset("mihomo-linux-amd64-v1.2.3.gz", self.DIGEST)]}
 
-    def release(self, tag="v1.2.3"):
-        return {"tag_name": tag, "assets": [asset("mihomo-linux-amd64-v1.2.3.gz")]}
+    def offline(self, monkeypatch):
+        def fail(*args, **kwargs):
+            raise OSError("offline")
 
-    def downloaded(self, monkeypatch, bin_path):
-        monkeypatch.setattr(
-            convert_mrs,
-            "select_kernel_asset",
-            lambda assets, tag_name, arch="amd64": {
-                "name": "mihomo-linux-amd64-v1.2.3.gz",
-                "url": "https://example.com/kernel.gz",
-                "digest": "sha256:" + "b" * 64,
-            },
-        )
-        monkeypatch.setattr(
-            convert_mrs,
-            "_download_kernel",
-            lambda url, expected_digest=None, output_path=None: Path(output_path or bin_path).write_bytes(
-                elf_binary(0x3E)
-            ),
-        )
+        monkeypatch.setattr(convert_mrs, "_open_url", fail)
 
-    def test_cache_version_change_during_validation_is_not_executed(self, monkeypatch, work_dir):
-        _bin_path, version_file = self.setup_kernel(monkeypatch, work_dir, cached_version="v1.2.3")
-
-        def change_version(*_a, **_k):
-            version_file.write_text("v9.9.9", encoding="utf-8")
-            return "a" * 64
-
-        monkeypatch.setattr(convert_mrs, "verify_kernel_file", change_version)
-        executions = []
-        monkeypatch.setattr(convert_mrs, "_verify_kernel", lambda: executions.append(True) or "Mihomo")
-        assert convert_mrs._cached_kernel_usable("v1.2.3", "a" * 64, "amd64") is None
-        assert executions == []
-
-    def test_cache_hit_reuses_kernel_without_download(self, monkeypatch, work_dir):
-        _bin_path, _version_file = self.setup_kernel(monkeypatch, work_dir, cached_version="v1.2.3")
-        fetch_calls = []
-        monkeypatch.setattr(
-            convert_mrs, "_fetch_latest_release_info", lambda *a, **k: fetch_calls.append(True) or self.release()
-        )
-        monkeypatch.setattr(convert_mrs, "verify_kernel_file", lambda *a, **k: "a" * 64)
-        monkeypatch.setattr(convert_mrs, "_verify_kernel", lambda *a: "Mihomo Meta v1.2.3")
-        downloads = []
-        monkeypatch.setattr(convert_mrs, "_download_kernel", lambda *a, **k: downloads.append(True))
-
-        convert_mrs.get_latest_mihomo()
-
-        assert downloads == []
-        assert fetch_calls == []
-
-    def test_pinned_release_is_fetched_by_tag_endpoint(self, monkeypatch, work_dir):
+    def test_cache_paths_are_isolated_by_digest(self, monkeypatch, work_dir):
         self.setup_kernel(monkeypatch, work_dir)
-        seen = []
+        first = convert_mrs._kernel_cache_paths(self.DIGEST)
+        second = convert_mrs._kernel_cache_paths("sha256:" + "f" * 64)
+        assert first[0].parent != second[0].parent
+        assert first[1].name == "mihomo.gz"
 
-        def fake_open(req, timeout=None):
-            seen.append(req.full_url)
-            raise RuntimeError("stop-after-recording")
-
-        monkeypatch.setattr(convert_mrs, "_open_url", fake_open)
-        monkeypatch.setattr(convert_mrs.time, "sleep", lambda _s: None)
-
-        with pytest.raises(SystemExit) as exc:
+    def test_digest_cache_cannot_escape_into_protected_directory(self, monkeypatch, work_dir):
+        bin_path, archive = self.setup_kernel(monkeypatch, work_dir)
+        archive.symlink_to(Path(convert_mrs.__file__))
+        with pytest.raises(SystemExit):
             convert_mrs.get_latest_mihomo()
-
-        assert exc.value.code == 1
-        assert seen[0] == "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/v1.2.3"
-        assert all("/latest" not in url for url in seen)
-
-    def test_pinned_release_tag_mismatch_is_rejected(self, monkeypatch, work_dir):
-        bin_path, _version_file = self.setup_kernel(monkeypatch, work_dir)
-        monkeypatch.setattr(
-            convert_mrs,
-            "_fetch_latest_release_info",
-            lambda *a, **k: {"tag_name": "v9.9.9", "assets": [asset("mihomo-linux-amd64-v9.9.9.gz")]},
-        )
-        downloads = []
-        monkeypatch.setattr(convert_mrs, "_download_kernel", lambda *a, **k: downloads.append(True))
-
-        with pytest.raises(SystemExit) as exc:
-            convert_mrs.get_latest_mihomo()
-
-        assert exc.value.code == 1
-        assert downloads == [], "tag 不一致时不得下载并按旧 SHA 校验"
+        assert self.requests == []
+        assert self.executed == []
+        assert archive.is_symlink()
         assert not bin_path.exists()
 
-    def test_print_hash_mode_preserves_cached_kernel(self, monkeypatch, work_dir):
-        bin_path, _version_file = self.setup_kernel(monkeypatch, work_dir, cached_version="v1.2.3")
-        monkeypatch.setattr(convert_mrs, "_fetch_latest_release_info", lambda *a, **k: self.release())
-        verifications = []
+    def test_legacy_elf_cache_is_not_trusted(self, monkeypatch, work_dir):
+        bin_path, archive = self.setup_kernel(monkeypatch, work_dir)
+        legacy = work_dir / "kernel" / "amd64" / "mihomo"
+        legacy.write_bytes(self.PAYLOAD)
+        self.offline(monkeypatch)
+        with pytest.raises(SystemExit):
+            convert_mrs.get_latest_mihomo()
+        assert self.executed == []
+        assert legacy.read_bytes() == self.PAYLOAD
+        assert not archive.exists()
+        assert not bin_path.exists()
 
-        def fake_verify(path, expected_sha, require_sha=False, **_kwargs):
-            verifications.append((expected_sha, require_sha))
-            return "a" * 64
-
-        monkeypatch.setattr(convert_mrs, "verify_kernel_file", fake_verify)
-        monkeypatch.setattr(convert_mrs, "_verify_kernel", lambda *a: "Mihomo Meta v1.2.3")
-        downloads = []
-        monkeypatch.setattr(convert_mrs, "_download_kernel", lambda *a, **k: downloads.append(True))
-
-        convert_mrs.get_latest_mihomo(skip_hash_check=True)
-
-        assert verifications == [("", False)]
-        assert downloads == []
-        assert bin_path.exists()
-
-    def test_broken_cache_is_replaced_by_download(self, monkeypatch, work_dir):
-        bin_path, version_file = self.setup_kernel(monkeypatch, work_dir, cached_version="v1.2.3")
-        monkeypatch.setattr(convert_mrs, "_fetch_latest_release_info", lambda *a, **k: self.release())
-        self.downloaded(monkeypatch, bin_path)
-        verifications = []
-
-        def fake_verify(path, expected_sha, require_sha=False, **_kwargs):
-            verifications.append(require_sha)
-            if Path(path) == bin_path:
-                raise ValueError("缓存损坏")
-            return "a" * 64
-
-        monkeypatch.setattr(convert_mrs, "verify_kernel_file", fake_verify)
-        monkeypatch.setattr(convert_mrs, "_verify_kernel", lambda *a: "Mihomo Meta v1.2.3")
-
+    def test_verified_archive_rebuilds_tampered_elf_offline(self, monkeypatch, work_dir):
+        bin_path, archive = self.setup_kernel(monkeypatch, work_dir, cached=True)
+        bin_path.write_bytes(b"tampered ELF")
+        self.offline(monkeypatch)
         convert_mrs.get_latest_mihomo()
+        assert self.executed == [self.PAYLOAD]
+        assert bin_path.read_bytes() == self.PAYLOAD
+        assert archive.read_bytes() == self.ARCHIVE
 
-        assert verifications == [True, True, True]
-        assert bin_path.read_bytes() == elf_binary(0x3E)
-        assert version_file.read_text(encoding="utf-8") == "v1.2.3"
-
-    def test_fresh_download_installs_kernel(self, monkeypatch, work_dir):
-        bin_path, version_file = self.setup_kernel(monkeypatch, work_dir)
-        monkeypatch.setattr(convert_mrs, "_fetch_latest_release_info", lambda *a, **k: self.release())
-        self.downloaded(monkeypatch, bin_path)
-        monkeypatch.setattr(convert_mrs, "verify_kernel_file", lambda *a, **k: "a" * 64)
-        monkeypatch.setattr(convert_mrs, "_verify_kernel", lambda *a: "Mihomo Meta v1.2.3")
-
+    @pytest.mark.parametrize("cached", [False, True])
+    def test_download_installs_verified_kernel_and_archive(self, monkeypatch, work_dir, cached):
+        bin_path, archive = self.setup_kernel(monkeypatch, work_dir, cached=cached)
+        if cached:
+            archive.write_bytes(b"tampered gzip")
         convert_mrs.get_latest_mihomo()
+        assert self.requests == [
+            "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/v1.2.3",
+            "https://example.com/mihomo-linux-amd64-v1.2.3.gz",
+        ]
+        assert self.executed == [self.PAYLOAD]
+        assert bin_path.read_bytes() == self.PAYLOAD
+        assert archive.read_bytes() == self.ARCHIVE
 
-        assert bin_path.read_bytes() == elf_binary(0x3E)
-        assert version_file.read_text(encoding="utf-8") == "v1.2.3"
+    @pytest.mark.parametrize("problem", ["wrong-tag", "missing-asset", "digest-drift"])
+    def test_release_metadata_mismatch_rejects_even_with_cache(self, monkeypatch, work_dir, problem):
+        bin_path, archive = self.setup_kernel(monkeypatch, work_dir, cached=True)
+        bin_path.write_bytes(self.PAYLOAD)
+        release = self.release()
+        if problem == "wrong-tag":
+            release["tag_name"] = "v9.9.9"
+        elif problem == "missing-asset":
+            release["assets"] = []
+        else:
+            release["assets"][0]["digest"] = "sha256:" + "f" * 64
+        monkeypatch.setattr(convert_mrs, "_fetch_latest_release_info", lambda **kwargs: release)
+        with pytest.raises(SystemExit) as exc:
+            convert_mrs.get_latest_mihomo(force_download=True)
+        assert exc.value.code == 1
+        assert self.requests == []
+        assert self.executed == []
+        assert archive.read_bytes() == self.ARCHIVE
+        assert bin_path.read_bytes() == self.PAYLOAD
+
+    def test_print_hash_mode_preserves_cached_kernel(self, monkeypatch, work_dir, capsys):
+        bin_path, archive = self.setup_kernel(monkeypatch, work_dir, cached=True)
+        bin_path.write_bytes(b"untrusted")
+        monkeypatch.setattr(sys, "argv", ["convert_mrs.py", "--print-kernel-hash"])
+        convert_mrs.main()
+        assert hashlib.sha256(self.PAYLOAD).hexdigest() in capsys.readouterr().out
+        assert self.executed == []
+        assert self.requests == []
+        assert bin_path.read_bytes() == b"untrusted"
+        assert archive.read_bytes() == self.ARCHIVE
 
     def test_post_download_sha_mismatch_exits(self, monkeypatch, work_dir):
-        bin_path, _version_file = self.setup_kernel(monkeypatch, work_dir)
-        monkeypatch.setattr(convert_mrs, "_fetch_latest_release_info", lambda *a, **k: self.release())
-        self.downloaded(monkeypatch, bin_path)
+        bin_path, archive = self.setup_kernel(monkeypatch, work_dir)
+        original = convert_mrs.verify_kernel_file
 
-        def fake_verify(*_a, **_k):
-            raise ValueError("内核哈希不匹配")
+        def corrupt_candidate(path, expected_sha):
+            path.write_bytes(self.PAYLOAD + b"corrupt")
+            return original(path, expected_sha)
 
-        monkeypatch.setattr(convert_mrs, "verify_kernel_file", fake_verify)
-
-        with pytest.raises(SystemExit) as exc:
+        monkeypatch.setattr(convert_mrs, "verify_kernel_file", corrupt_candidate)
+        with pytest.raises(SystemExit):
             convert_mrs.get_latest_mihomo()
-
-        assert exc.value.code == 1
+        assert self.executed == []
         assert not bin_path.exists()
+        assert not archive.exists()
 
-    def test_failed_candidate_cannot_become_fallback_cache(self, monkeypatch, work_dir):
-        bin_path, version_file = self.setup_kernel(monkeypatch, work_dir)
-        monkeypatch.setattr(convert_mrs, "_fetch_latest_release_info", lambda *a, **k: self.release())
-        self.downloaded(monkeypatch, bin_path)
-        monkeypatch.setattr(convert_mrs, "verify_kernel_file", lambda *a, **k: "a" * 64)
+    @pytest.mark.parametrize("cached", [False, True])
+    def test_failed_candidate_preserves_existing_cache(self, monkeypatch, work_dir, cached):
+        bin_path, archive = self.setup_kernel(monkeypatch, work_dir, cached=cached)
+        if cached:
+            bin_path.write_bytes(self.PAYLOAD)
         calls = []
 
-        def fake_verify_kernel(kernel_bin=None):
-            calls.append(Path(kernel_bin or convert_mrs.KERNEL_BIN))
-            return "unknown" if len(calls) == 1 else "Mihomo cached"
+        def fail(candidate):
+            calls.append(Path(candidate))
+            return "unknown"
 
-        monkeypatch.setattr(convert_mrs, "_verify_kernel", fake_verify_kernel)
-        with pytest.raises(SystemExit) as exc:
-            convert_mrs.get_latest_mihomo()
-
-        assert exc.value.code == 1
-        assert len(calls) == 1
-        assert calls[0] != bin_path
-        assert not bin_path.exists()
-        assert not version_file.exists()
-
-    def test_failed_candidate_preserves_previous_cache_for_fallback(self, monkeypatch, work_dir):
-        bin_path, version_file = self.setup_kernel(monkeypatch, work_dir, cached_version="v1.2.2")
-        previous = bin_path.read_bytes()
-        monkeypatch.setattr(convert_mrs, "_fetch_latest_release_info", lambda *a, **k: self.release())
-        monkeypatch.setattr(
-            convert_mrs,
-            "_download_kernel",
-            lambda url, expected_digest=None, output_path=None: Path(output_path or bin_path).write_bytes(
-                b"new-candidate"
-            ),
-        )
-        monkeypatch.setattr(convert_mrs, "verify_kernel_file", lambda *a, **k: "a" * 64)
-        calls = []
-
-        def fake_verify_kernel(kernel_bin=None):
-            calls.append(Path(kernel_bin or convert_mrs.KERNEL_BIN))
-            return "unknown" if len(calls) == 1 else "Mihomo cached"
-
-        monkeypatch.setattr(convert_mrs, "_verify_kernel", fake_verify_kernel)
-        convert_mrs.get_latest_mihomo()
-
-        assert len(calls) == 2
-        assert calls[0] != bin_path
-        assert calls[1] == bin_path
-        assert bin_path.read_bytes() == previous
-        assert version_file.read_text(encoding="utf-8") == "v1.2.2"
-
-    def test_fetch_failure_degrades_to_verified_cache(self, monkeypatch, work_dir):
-        bin_path, version_file = self.setup_kernel(monkeypatch, work_dir, cached_version="v1.2.2")
-        previous = bin_path.read_bytes()
-        fetches = []
-
-        def fake_fetch(*_a, **kwargs):
-            fetches.append(kwargs.get("pinned"))
-            raise RuntimeError("网络不可用")
-
-        monkeypatch.setattr(convert_mrs, "_fetch_latest_release_info", fake_fetch)
-        monkeypatch.setattr(convert_mrs, "verify_kernel_file", lambda *a, **k: "a" * 64)
-        monkeypatch.setattr(convert_mrs, "_verify_kernel", lambda *a: "Mihomo Meta v1.2.2")
-        downloads = []
-        monkeypatch.setattr(convert_mrs, "_download_kernel", lambda *a, **k: downloads.append(a))
-
-        convert_mrs.get_latest_mihomo()
-
-        assert fetches == ["v1.2.3"]
-        assert downloads == []
-        assert bin_path.read_bytes() == previous
-        assert version_file.read_text(encoding="utf-8") == "v1.2.2"
-
-    def test_fallback_rejects_version_output_without_mihomo(self, monkeypatch, work_dir):
-        self.setup_kernel(monkeypatch, work_dir, cached_version="v1.2.3")
-
-        def fake_fetch(*_a, **_k):
-            raise RuntimeError("网络不可用")
-
-        monkeypatch.setattr(convert_mrs, "_fetch_latest_release_info", fake_fetch)
-        monkeypatch.setattr(convert_mrs, "verify_kernel_file", lambda *a, **k: "a" * 64)
-        monkeypatch.setattr(convert_mrs, "_verify_kernel", lambda *a, **k: "unknown")
-        with pytest.raises(SystemExit) as exc:
-            convert_mrs.get_latest_mihomo()
-
-        assert exc.value.code == 1
+        monkeypatch.setattr(convert_mrs, "_verify_kernel", fail)
+        with pytest.raises(SystemExit):
+            convert_mrs.get_latest_mihomo(force_download=True)
+        assert len(calls) == 1 and calls[0] != bin_path
+        assert bin_path.exists() == cached
+        assert archive.exists() == cached
+        if cached:
+            assert archive.read_bytes() == self.ARCHIVE
+            assert bin_path.read_bytes() == self.PAYLOAD
 
     def test_fetch_failure_without_usable_cache_exits(self, monkeypatch, work_dir):
-        self.setup_kernel(monkeypatch, work_dir, cached_version="v1.2.3")
-
-        def fake_fetch(*_a, **_k):
-            raise RuntimeError("网络不可用")
-
-        def fake_verify(*_a, **_k):
-            raise ValueError("缓存校验失败")
-
-        monkeypatch.setattr(convert_mrs, "_fetch_latest_release_info", fake_fetch)
-        monkeypatch.setattr(convert_mrs, "verify_kernel_file", fake_verify)
-
-        with pytest.raises(SystemExit) as exc:
+        bin_path, archive = self.setup_kernel(monkeypatch, work_dir, cached=True)
+        archive.write_bytes(b"invalid")
+        self.offline(monkeypatch)
+        with pytest.raises(SystemExit):
             convert_mrs.get_latest_mihomo()
+        assert self.executed == []
+        assert not bin_path.exists()
+        assert archive.read_bytes() == b"invalid"
 
-        assert exc.value.code == 1
-
-    def test_missing_asset_exits(self, monkeypatch, work_dir):
+    @pytest.mark.parametrize(
+        ("payload", "limit"),
+        [(gzip.compress(b"X" * 4096, mtime=0), 128), (gzip.compress(elf_binary(0xB7), mtime=0), 1024)],
+        ids=["decompression-limit", "wrong-elf-machine"],
+    )
+    def test_pinned_archive_must_still_pass_extraction_and_elf_checks(self, monkeypatch, work_dir, payload, limit):
         self.setup_kernel(monkeypatch, work_dir)
-        monkeypatch.setattr(
-            convert_mrs, "_fetch_latest_release_info", lambda *a, **k: {"tag_name": "v1.2.3", "assets": []}
-        )
-        monkeypatch.setattr(convert_mrs, "select_kernel_asset", lambda *a, **k: None)
-
-        with pytest.raises(SystemExit) as exc:
+        digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+        monkeypatch.setattr(convert_mrs, "EXPECTED_DIGEST", digest)
+        monkeypatch.setattr(convert_mrs, "MAX_KERNEL_BYTES", limit)
+        binary, archive = convert_mrs._kernel_cache_paths(digest)
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(payload)
+        self.offline(monkeypatch)
+        with pytest.raises(SystemExit):
             convert_mrs.get_latest_mihomo()
-
-        assert exc.value.code == 1
+        assert self.executed == []
+        assert not binary.exists()
+        assert archive.read_bytes() == payload
 
     def test_platform_guard_exits_off_linux(self, monkeypatch):
         monkeypatch.setattr(convert_mrs.sys, "platform", "win32")
-
         with pytest.raises(SystemExit) as exc:
             convert_mrs.ensure_kernel_platform()
-
         assert exc.value.code == 1
-
-    def test_print_kernel_hash_mode(self, monkeypatch, work_dir, capsys):
-        seen = []
-        monkeypatch.setattr(convert_mrs, "ensure_kernel_platform", lambda: None)
-        monkeypatch.setattr(convert_mrs, "ensure_config_usable", lambda: None)
-        monkeypatch.setattr(
-            convert_mrs, "get_latest_mihomo", lambda skip_hash_check=False: seen.append(skip_hash_check)
-        )
-        monkeypatch.setattr(convert_mrs, "file_sha256", lambda path: "f" * 64)
-        monkeypatch.setattr(convert_mrs, "KERNEL_BIN", "kernel")
-        monkeypatch.setattr(sys, "argv", ["convert_mrs.py", "--print-kernel-hash"])
-
-        convert_mrs.main()
-
-        assert seen == [True]
-        assert "f" * 64 in capsys.readouterr().out
 
 
 class TestConvertOutput:
@@ -1237,16 +1092,45 @@ class TestSmokeConvert:
 
     def test_success_cleans_up_temp_files(self, monkeypatch, work_dir):
         self.prepare(monkeypatch, work_dir)
+        behaviors = []
 
         def fake_run(cmd, **_kwargs):
-            Path(cmd[-1]).write_bytes(valid_mrs_bytes())
+            behaviors.append(cmd[2])
+            rules = Path(cmd[-2]).read_text().splitlines()
+            encoder = domain_mrs_bytes if cmd[2] == "domain" else ipcidr_mrs_bytes
+            Path(cmd[-1]).write_bytes(encoder(rules))
 
         monkeypatch.setattr(convert_mrs.subprocess, "run", fake_run)
 
         convert_mrs._smoke_convert()
 
-        assert not (work_dir / "smoke-input.txt").exists()
-        assert not (work_dir / "smoke-output.mrs").exists()
+        assert behaviors == ["domain", "ipcidr"]
+        assert not list(work_dir.iterdir())
+
+    @pytest.mark.parametrize("behavior", ["domain", "ipcidr"])
+    def test_structurally_valid_unrelated_rules_are_rejected(self, monkeypatch, work_dir, behavior):
+        self.prepare(monkeypatch, work_dir)
+        substitutes = {
+            "domain": "smoke-test.com\n+.example.net\n",
+            "ipcidr": "1.1.1.0/24\n172.16.0.0/12\n2001:db8:1::/48\n",
+        }
+
+        def fake_run(cmd, **_kwargs):
+            rules = Path(cmd[-2]).read_text().splitlines()
+            if cmd[2] == behavior:
+                encoder = domain_mrs_bytes if behavior == "domain" else ipcidr_mrs_bytes
+                Path(cmd[-1]).write_bytes(encoder(substitutes[behavior].splitlines()))
+            else:
+                encoder = domain_mrs_bytes if cmd[2] == "domain" else ipcidr_mrs_bytes
+                Path(cmd[-1]).write_bytes(encoder(rules))
+
+        monkeypatch.setattr(convert_mrs.subprocess, "run", fake_run)
+
+        with pytest.raises(SystemExit) as exc:
+            convert_mrs._smoke_convert()
+
+        assert exc.value.code == 1
+        assert not list(work_dir.iterdir())
 
     def test_kernel_failure_exits(self, monkeypatch, work_dir):
         self.prepare(monkeypatch, work_dir)
@@ -1279,6 +1163,37 @@ class TestSmokeConvert:
             convert_mrs._smoke_convert()
 
         assert exc.value.code == 1
+        assert (work_dir / "smoke-output.mrs").read_bytes() == b"stale"
+
+    @pytest.mark.parametrize("nested_fails", [False, True])
+    def test_overlapping_smokes_use_independent_files(self, monkeypatch, work_dir, nested_fails):
+        self.prepare(monkeypatch, work_dir)
+        sources = []
+        nested = False
+
+        def fake_run(cmd, **_kwargs):
+            nonlocal nested
+            source = Path(cmd[-2])
+            rules = source.read_text().splitlines()
+            sources.append(source)
+            if not nested:
+                nested = True
+                if nested_fails:
+                    with pytest.raises(SystemExit):
+                        convert_mrs._smoke_convert()
+                else:
+                    convert_mrs._smoke_convert()
+                assert source.read_text().splitlines() == rules
+            elif nested_fails and source.parent != sources[0].parent:
+                raise subprocess.CalledProcessError(1, cmd)
+            encoder = domain_mrs_bytes if cmd[2] == "domain" else ipcidr_mrs_bytes
+            Path(cmd[-1]).write_bytes(encoder(rules))
+
+        monkeypatch.setattr(convert_mrs.subprocess, "run", fake_run)
+        convert_mrs._smoke_convert()
+        assert len(sources) == (3 if nested_fails else 4)
+        assert len({source.parent for source in sources}) == 2
+        assert not list(work_dir.iterdir())
 
     def test_undecodable_output_exits_and_cleans_up(self, monkeypatch, work_dir):
         self.prepare(monkeypatch, work_dir)
@@ -1297,86 +1212,22 @@ class TestSmokeConvert:
         assert not (work_dir / "smoke-output.mrs").exists()
 
 
-class TestBumpConfigSuccess:
-    def test_full_bump_writes_pin_and_outputs(self, monkeypatch, work_dir):
-        cfg = work_dir / "config.yaml"
-        cfg.write_text(
-            'pinned_version: "v1.0.0"\nkernel_sha256: "old"\nkernel_sha256_arm64: "old-arm"\n',
-            encoding="utf-8",
-        )
-        gh_output = work_dir / "gh_output.txt"
-        monkeypatch.chdir(work_dir)
-        monkeypatch.setenv("GITHUB_OUTPUT", str(gh_output))
-        monkeypatch.setattr(convert_mrs, "KERNEL_CACHE_DIR", work_dir / "cache")
-        monkeypatch.setattr(convert_mrs, "KERNEL_BIN", str(work_dir / "cache" / "mihomo"))
-        monkeypatch.setattr(
-            convert_mrs, "_fetch_latest_release_info", lambda *a, **k: {"tag_name": "v9.9.9", "assets": []}
-        )
-
-        def fake_select(_assets, _tag_name, arch="amd64"):
-            return {
-                "name": f"mihomo-linux-{arch}-v9.9.9.gz",
-                "url": f"https://example.com/{arch}-kernel.gz",
-                "digest": "sha256:" + "c" * 64,
-            }
-
-        monkeypatch.setattr(convert_mrs, "select_kernel_asset", fake_select)
-        downloads = []
-        binaries = {"amd64": elf_binary(62), "arm64": elf_binary(183)}
-
-        def download(url, expected_digest=None, output_path=None):
-            downloads.append((url, expected_digest, str(output_path)))
-            arch = output_path.name.removeprefix("mihomo-")
-            output_path.write_bytes(binaries[arch])
-
-        hash_reads = []
-        file_sha256 = convert_mrs.file_sha256
-
-        def record_sha256(path):
-            hash_reads.append(Path(path).name)
-            return file_sha256(path)
-
-        monkeypatch.setattr(convert_mrs, "_download_kernel", download)
-        monkeypatch.setattr(convert_mrs, "file_sha256", record_sha256)
-        monkeypatch.setattr(convert_mrs, "_verify_kernel", lambda *a, **k: "Mihomo Meta v9.9.9")
-        monkeypatch.setattr(convert_mrs, "_smoke_convert", lambda *a, **k: None)
-        monkeypatch.setattr(convert_mrs, "current_kernel_arch", lambda: "amd64")
-        for name in ("info", "warning", "error", "group_start", "group_end"):
-            monkeypatch.setattr(convert_mrs, name, lambda *a, **k: None)
-
-        convert_mrs.bump_config()
-
-        text = cfg.read_text(encoding="utf-8")
-        assert 'pinned_version: "v9.9.9"' in text
-        assert f'kernel_sha256: "{hashlib.sha256(binaries["amd64"]).hexdigest()}"' in text
-        assert f'kernel_sha256_arm64: "{hashlib.sha256(binaries["arm64"]).hexdigest()}"' in text
-        assert gh_output.read_text(encoding="utf-8") == "changed=true\ntag=v9.9.9\n"
-        assert downloads == [
-            ("https://example.com/amd64-kernel.gz", "sha256:" + "c" * 64, str(work_dir / "cache" / "mihomo-amd64")),
-            ("https://example.com/arm64-kernel.gz", "sha256:" + "c" * 64, str(work_dir / "cache" / "mihomo-arm64")),
-        ]
-        assert hash_reads == ["mihomo-amd64", "mihomo-arm64"]
-
-
 class TestBumpConfigRecomputesSameTag:
     TAG = "v9.9.9"
-    AMD64_SHA = "e" * 64
-    ARM64_SHA = "f" * 64
+    PAYLOAD = elf_binary(0x3E)
+    ARCHIVE = gzip.compress(PAYLOAD, mtime=0)
+    DIGEST = "sha256:" + hashlib.sha256(ARCHIVE).hexdigest()
 
-    def config_text(self, tag=None, amd64=None, arm64=None):
+    def config_text(self, tag=None, digest=None):
         return (
             "mihomo:\n"
             f'  pinned_version: "{self.TAG if tag is None else tag}"\n'
-            f'  kernel_sha256: "{self.AMD64_SHA if amd64 is None else amd64}"\n'
-            f'  kernel_sha256_arm64: "{self.ARM64_SHA if arm64 is None else arm64}"\n'
+            f'  kernel_asset_digest: "{self.DIGEST if digest is None else digest}"\n'
         )
 
     def release_assets(self, tag=None):
         target = self.TAG if tag is None else tag
-        return [
-            asset(f"mihomo-linux-amd64-{target}.gz", "sha256:" + "a" * 64),
-            asset(f"mihomo-linux-arm64-{target}.gz", "sha256:" + "b" * 64),
-        ]
+        return [asset(f"mihomo-linux-amd64-{target}.gz", self.DIGEST)]
 
     def run_bump(self, monkeypatch, work_dir, config_text, *, tag=None, assets=None):
         cfg = work_dir / "config.yaml"
@@ -1396,22 +1247,21 @@ class TestBumpConfigRecomputesSameTag:
             },
         )
         downloads = []
-        monkeypatch.setattr(
-            convert_mrs,
-            "_download_kernel",
-            lambda url, expected_digest=None, output_path=None: downloads.append((url, str(output_path))),
-        )
-        computed = {"amd64": self.AMD64_SHA, "arm64": self.ARM64_SHA}
-        monkeypatch.setattr(
-            convert_mrs, "verify_kernel_file", lambda *a, expected_arch, **k: computed[expected_arch],
-        )
+
+        def open_url(request, timeout=None):
+            downloads.append(request.full_url)
+            return io.BytesIO(self.ARCHIVE)
+
+        monkeypatch.setattr(convert_mrs, "_open_url", open_url)
+        monkeypatch.setattr(convert_mrs.time, "sleep", lambda *_: None)
         kernel_runs = []
-        monkeypatch.setattr(
-            convert_mrs, "_verify_kernel", lambda *a, **k: kernel_runs.append(Path(a[0])) or "Mihomo Meta v9.9.9"
-        )
+        def run_kernel(candidate):
+            kernel_runs.append(Path(candidate).read_bytes())
+            return "Mihomo Meta v9.9.9"
+
+        monkeypatch.setattr(convert_mrs, "_verify_kernel", run_kernel)
         smoke = []
-        monkeypatch.setattr(convert_mrs, "_smoke_convert", lambda *a, **k: smoke.append(True))
-        monkeypatch.setattr(convert_mrs, "current_kernel_arch", lambda: "amd64")
+        monkeypatch.setattr(convert_mrs, "_smoke_convert", lambda candidate: smoke.append(Path(candidate).read_bytes()))
         for name in ("info", "warning", "error", "success", "group_start", "group_end", "gh_error"):
             monkeypatch.setattr(convert_mrs, name, lambda *a, **k: None)
         convert_mrs.bump_config()
@@ -1423,24 +1273,23 @@ class TestBumpConfigRecomputesSameTag:
 
         assert cfg.read_text(encoding="utf-8") == text
         assert not gh_output.exists(), "完全匹配时不得输出 changed"
-        assert len(downloads) == 2, "同 tag 也必须重算双架构哈希"
+        assert downloads == [f"https://example.com/mihomo-linux-amd64-{self.TAG}.gz"]
         assert kernel_runs == []
         assert smoke == []
 
-    def test_empty_amd64_hash_is_recomputed_and_reported(self, monkeypatch, work_dir):
+    def test_empty_digest_is_recomputed_and_reported(self, monkeypatch, work_dir):
         cfg, gh_output, _downloads, kernel_runs, smoke = self.run_bump(
-            monkeypatch, work_dir, self.config_text(amd64="")
+            monkeypatch, work_dir, self.config_text(digest="")
         )
 
         assert cfg.read_text(encoding="utf-8") == self.config_text()
         assert gh_output.read_text(encoding="utf-8") == f"changed=true\ntag={self.TAG}\n"
-        assert kernel_runs and smoke == [True]
+        assert kernel_runs == smoke == [self.PAYLOAD]
         assert stat.S_IMODE(cfg.stat().st_mode) == 0o400
         assert not list(work_dir.glob(".config.yaml.*")), "原子写入不得残留临时文件"
 
-    @pytest.mark.parametrize(("arch", "value"), [("amd64", "0"), ("arm64", "1")])
-    def test_drifted_hash_is_rejected(self, arch, value, monkeypatch, work_dir):
-        text = self.config_text(**{arch: value * 64})
+    def test_drifted_digest_is_rejected(self, monkeypatch, work_dir):
+        text = self.config_text(digest="sha256:" + "0" * 64)
         with pytest.raises(SystemExit) as exc:
             self.run_bump(monkeypatch, work_dir, text)
 
@@ -1448,19 +1297,19 @@ class TestBumpConfigRecomputesSameTag:
         assert (work_dir / "config.yaml").read_text(encoding="utf-8") == text
         assert not (work_dir / "gh_output.txt").exists()
 
-    def test_new_tag_rewrites_all_three_fields(self, monkeypatch, work_dir):
-        text = self.config_text(tag="v1.0.0", amd64="a" * 64, arm64="b" * 64)
-        cfg, gh_output, *_rest = self.run_bump(monkeypatch, work_dir, text)
+    def test_new_tag_rewrites_both_pin_fields(self, monkeypatch, work_dir):
+        text = self.config_text(tag="v1.0.0", digest="sha256:" + "a" * 64)
+        cfg, gh_output, downloads, kernel_runs, smoke = self.run_bump(monkeypatch, work_dir, text)
 
         assert cfg.read_text(encoding="utf-8") == self.config_text()
         assert gh_output.read_text(encoding="utf-8") == f"changed=true\ntag={self.TAG}\n"
+        assert downloads == [f"https://example.com/mihomo-linux-amd64-{self.TAG}.gz"]
+        assert kernel_runs == smoke == [self.PAYLOAD]
 
-    @pytest.mark.parametrize("missing", ["arm64-asset", "arm64-digest"])
+    @pytest.mark.parametrize("missing", ["asset", "digest"])
     def test_same_tag_missing_requirements_fail_closed(self, missing, monkeypatch, work_dir):
         text = self.config_text()
-        assets = [asset(f"mihomo-linux-amd64-{self.TAG}.gz", "sha256:" + "a" * 64)]
-        if missing == "arm64-digest":
-            assets.append(asset(f"mihomo-linux-arm64-{self.TAG}.gz", digest=""))
+        assets = [] if missing == "asset" else [asset(f"mihomo-linux-amd64-{self.TAG}.gz", digest="")]
         with pytest.raises(SystemExit) as exc:
             self.run_bump(monkeypatch, work_dir, text, assets=assets)
 

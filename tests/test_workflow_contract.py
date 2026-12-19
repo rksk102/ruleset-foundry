@@ -174,11 +174,13 @@ def test_write_jobs_gate_on_default_branch():
 def test_kernel_write_and_notify_gate_on_default_branch():
     workflow = load_workflow("kernel-bump.yml")
     commit_if = workflow["jobs"]["commit"]["if"]
+    provider_gate = "vars.MIHOMO_UPDATE_PROVIDER != 'renovate'"
+    assert workflow["jobs"]["prepare"]["if"] == provider_gate
     assert commit_if.startswith(
-        "needs.prepare.outputs.changed == 'true' && needs.validate_arm64.result == 'success' && "
+        f"{provider_gate} && needs.prepare.outputs.changed == 'true' && needs.validate_amd64.result == 'success' && "
     )
     assert commit_if.endswith(DEFAULT_BRANCH_GATE)
-    assert workflow["jobs"]["notify-on-failure"]["if"] == f"always() && {DEFAULT_BRANCH_GATE}"
+    assert workflow["jobs"]["notify-on-failure"]["if"] == f"always() && {provider_gate} && {DEFAULT_BRANCH_GATE}"
 
 
 def test_kernel_bump_commit_prepares_python_environment():
@@ -212,8 +214,6 @@ def test_ci_kernel_smoke_reuses_pipeline_kernel_cache():
     assert job["runs-on"] == "ubuntu-latest"
     runs = "\n".join(str(step.get("run", "")) for step in job["steps"])
     assert "--verify-current-kernel" in runs
-    assert "convert-ruleset" in runs
-    assert "test -s" in runs
 
     pipeline_steps = load_workflow("pipeline.yml")["jobs"]["build"]["steps"]
     expected = next(
@@ -227,29 +227,109 @@ def test_ci_kernel_smoke_reuses_pipeline_kernel_cache():
     assert actual["uses"] == expected["uses"]
     assert actual["with"]["path"] == expected["with"]["path"]
     assert actual["with"]["key"] == expected["with"]["key"]
-    assert actual["with"]["restore-keys"].splitlines() == expected["with"]["restore-keys"].splitlines()
+    assert "restore-keys" not in actual["with"]
+    assert "restore-keys" not in expected["with"]
     assert not [step for step in job["steps"] if step.get("uses", "").startswith("actions/cache/save@")]
 
 
-def test_ci_kernel_smoke_uses_arch_path_and_versioned_cache_layout():
+def test_ci_kernel_smoke_and_pipeline_cache_only_the_pinned_archive():
     ci = load_workflow("ci.yml")
     pipeline = load_workflow("pipeline.yml")
-    smoke = next(
-        step for step in ci["jobs"]["kernel-smoke"]["steps"] if step.get("name") == "用缓存内核转换最小 ipcidr 输入"
-    )
-    assert smoke["env"]["KERNEL"] == "${{ steps.kernel-key.outputs.path }}/${{ steps.kernel-key.outputs.arch }}/mihomo"
-    key_step = next(step for step in ci["jobs"]["kernel-smoke"]["steps"] if step.get("id") == "kernel-key")
-    assert 'print("arch=" + current_kernel_arch())' in key_step["run"]
-
     for workflow, job_name in ((ci, "kernel-smoke"), (pipeline, "build")):
+        key_step = next(step for step in workflow["jobs"][job_name]["steps"] if step.get("id") == "kernel-key")
+        result = _run_python_body(_heredoc_body(key_step["run"]))
+        assert result.returncode == 0, result.stdout + result.stderr
+        outputs = dict(line.split("=", 1) for line in result.stdout.splitlines())
+        config = yaml.safe_load((REPO / "config.yaml").read_text(encoding="utf-8"))["mihomo"]
+        digest = config["kernel_asset_digest"].removeprefix("sha256:")
+        assert Path(outputs["path"]) == Path(config["kernel_cache_path"]) / "amd64" / digest / "mihomo.gz"
         cache_steps = [step for step in workflow["jobs"][job_name]["steps"] if "actions/cache/" in step.get("uses", "")]
         for step in cache_steps:
-            if "key" in step["with"]:
-                assert step["with"]["key"].startswith("mihomo-v2-")
-            if "restore-keys" in step["with"]:
-                assert "mihomo-${{ runner.os }}-${{ runner.arch }}-${{ steps.kernel-key.outputs.key }}" in step[
-                    "with"
-                ]["restore-keys"]
+            assert step["with"]["key"].startswith("mihomo-v3-")
+            assert "restore-keys" not in step["with"]
+
+
+@pytest.mark.parametrize("invalid", [None, "PR_AUTHOR_ID", "PR_AUTHOR_TYPE", "PR_AUTHOR_LOGIN",
+                                     "HEAD_REPOSITORY", "BASE_BRANCH", "HEAD_SHA"])
+def test_renovate_kernel_ci_binds_bot_identity_and_exact_commits(work_dir, invalid):
+    job = load_workflow("ci.yml")["jobs"]["kernel-smoke"]
+    step = next(item for item in job["steps"] if item.get("id") == "renovate-kernel")
+    env = {
+        "PR_AUTHOR_ID": "29139614", "PR_AUTHOR_TYPE": "Bot", "PR_AUTHOR_LOGIN": "renovate[bot]",
+        "HEAD_REPOSITORY": "owner/repo", "GITHUB_REPOSITORY": "owner/repo", "BASE_BRANCH": "main",
+        "BASE_SHA": "a" * 40, "HEAD_SHA": "b" * 40, "HEAD_BRANCH": "renovate/mihomo-kernel",
+    }
+    if invalid:
+        env[invalid] = "unexpected"
+    for command in ("python",):
+        fake = work_dir / command
+        fake.write_text('#!/bin/bash\nprintf "%s\\n" "$0 $*" >> calls.txt\n', encoding="utf-8")
+        fake.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", step["run"]], cwd=work_dir, capture_output=True, text=True,
+        env={**os.environ, **env, "PATH": f"{work_dir}{os.pathsep}{os.environ['PATH']}"},
+    )
+    assert (result.returncode == 0) == (invalid is None), result.stdout + result.stderr
+    calls = work_dir / "calls.txt"
+    if invalid:
+        assert "Renovate PR" in result.stdout
+        assert not calls.exists()
+    else:
+        assert calls.read_text().splitlines() == [
+            f"{work_dir}/python scripts/kernel_pin.py --verify-pr --base-sha {'a' * 40} "
+            f"--head-sha {'b' * 40} --head-branch renovate/mihomo-kernel",
+        ]
+    checkout = next(item for item in job["steps"] if str(item.get("uses", "")).startswith("actions/checkout@"))
+    assert checkout["with"]["fetch-depth"] == 0
+
+
+@pytest.mark.parametrize(
+    ("outcome", "changed", "expected"),
+    [("success", "true", "--force-download"), ("success", "false", ""),
+     ("skipped", "", ""), ("success", "", None)],
+)
+def test_renovate_kernel_change_forces_fresh_asset_verification(work_dir, outcome, changed, expected):
+    step = _step(load_workflow("ci.yml")["jobs"]["kernel-smoke"], "校验当前内核可运行")
+    python = work_dir / "python"
+    python.write_text('#!/bin/bash\nprintf "%s\\n" "$*" > arguments.txt\n', encoding="utf-8")
+    python.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", step["run"]], cwd=work_dir, capture_output=True, text=True,
+        env={
+            **os.environ, "KERNEL_CHANGED": changed, "RENOVATE_VALIDATION": outcome,
+            "PATH": f"{work_dir}{os.pathsep}{os.environ['PATH']}",
+        },
+    )
+    assert (result.returncode == 0) == (expected is not None), result.stdout + result.stderr
+    arguments = work_dir / "arguments.txt"
+    if expected is None:
+        assert not arguments.exists()
+        assert "缺少有效变更结果" in result.stdout
+    else:
+        assert arguments.read_text().strip() == f"scripts/convert_mrs.py --verify-current-kernel {expected}".strip()
+
+
+@pytest.mark.parametrize("same_pin", [True, False])
+def test_renovate_kernel_ci_tests_the_validated_head_config(work_dir, same_pin):
+    _init_git_repo(work_dir)
+    config = work_dir / "config.yaml"
+    config.write_text('mihomo:\n  pinned_version: "v1.0.0"\n', encoding="utf-8")
+    _git(work_dir, "add", "config.yaml")
+    _git(work_dir, "commit", "-qm", "head")
+    head = _git(work_dir, "rev-parse", "HEAD")
+    (work_dir / "another.txt").write_text("base update\n", encoding="utf-8")
+    if not same_pin:
+        config.write_text('mihomo:\n  pinned_version: "v2.0.0"\n', encoding="utf-8")
+    _git(work_dir, "add", ".")
+    _git(work_dir, "commit", "-qm", "tested")
+    step = _step(load_workflow("ci.yml")["jobs"]["kernel-smoke"], "核对受检内核配置与合并检出一致")
+    assert step["if"] == "steps.renovate-kernel.outputs.kernel_changed == 'true'"
+    command = next(line for line in step["run"].splitlines() if line.startswith("git diff "))
+    result = subprocess.run(
+        ["bash", "-c", command], cwd=work_dir, capture_output=True, text=True,
+        env={**os.environ, "HEAD_SHA": head},
+    )
+    assert (result.returncode == 0) is same_pin, result.stdout + result.stderr
 
 
 def test_pipeline_uses_configured_output_dirs_for_artifacts():
@@ -296,8 +376,7 @@ def test_setup_python_env_pins_exact_patch_version():
         for step in action["runs"]["steps"]
         if step.get("uses", "").startswith("actions/setup-python@")
     )
-    assert re.fullmatch(r"\d+\.\d+\.\d+", setup["with"]["python-version"])
-    assert setup["with"]["python-version"] == "3.14.10"
+    assert re.fullmatch(r"3\.14\.\d+", setup["with"]["python-version"])
 
 
 @pytest.mark.parametrize("runtime_only", [False, True])
@@ -457,6 +536,64 @@ def test_dependency_merge_required_checks_cover_all_ci_jobs():
     workflow = load_workflow("ci.yml")
     expected = {job.get("name", job_name) for job_name, job in workflow["jobs"].items()}
     assert set(_dependency_policy()["required_checks"]) == expected
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [None, "failed-need", "skipped-need", "cancelled-need", "missing-job", "duplicate-job", "incomplete-list",
+     "stale-attempt", "wrong-head", "failed-job", "running-job", "api-error"],
+)
+def test_ci_complete_requires_successful_current_attempt(work_dir, problem):
+    workflow = load_workflow("ci.yml")
+    gate = workflow["jobs"]["ci-complete"]
+    job_ids = set(workflow["jobs"]) - {"ci-complete"}
+    assert set(gate["needs"]) == job_ids
+    needs = {job_id: {"result": "success"} for job_id in job_ids}
+    jobs = [
+        {
+            "name": workflow["jobs"][job_id].get("name", job_id),
+            "run_id": 10, "run_attempt": 2, "head_sha": "a" * 40,
+            "status": "completed", "conclusion": "success",
+        }
+        for job_id in sorted(job_ids)
+    ]
+    if problem in ("failed-need", "skipped-need", "cancelled-need"):
+        needs["test"]["result"] = {
+            "failed-need": "failure", "skipped-need": "skipped", "cancelled-need": "cancelled",
+        }[problem]
+    elif problem == "missing-job":
+        jobs.pop()
+    elif problem == "duplicate-job":
+        jobs.append(jobs[0].copy())
+    elif problem == "stale-attempt":
+        jobs[0]["run_attempt"] = 1
+    elif problem == "wrong-head":
+        jobs[0]["head_sha"] = "b" * 40
+    elif problem == "failed-job":
+        jobs[0]["conclusion"] = "failure"
+    elif problem == "running-job":
+        jobs[0]["status"] = "in_progress"
+    total = len(jobs) + (1 if problem == "incomplete-list" else 0)
+    (work_dir / "jobs.json").write_text(json.dumps([{"jobs": jobs, "total_count": total}]), encoding="utf-8")
+    gh = work_dir / "gh"
+    gh.write_text(
+        '#!/usr/bin/env bash\n'
+        'test "$*" = "api --paginate --slurp repos/owner/repo/actions/runs/10/attempts/2/jobs?per_page=100" || exit 2\n'
+        'test "$API_ERROR" = "false" || exit 1\n'
+        'cat jobs.json\n',
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", gate["steps"][0]["run"]], cwd=work_dir, capture_output=True, text=True,
+        env={
+            **os.environ, "PATH": f"{work_dir}{os.pathsep}{os.environ['PATH']}",
+            "NEEDS_JSON": json.dumps(needs), "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_RUN_ID": "10", "GITHUB_RUN_ATTEMPT": "2", "PR_HEAD": "a" * 40,
+            "API_ERROR": str(problem == "api-error").lower(),
+        },
+    )
+    assert (result.returncode == 0) == (problem is None), result.stdout + result.stderr
 
 
 def test_dependency_merge_checks_are_all_required_ci_jobs():
@@ -1231,7 +1368,13 @@ def test_publish_runs_serialize_latest_writes_across_publish_workflows():
             "group": "default-branch-write",
             "cancel-in-progress": False,
         }
-        assert all("concurrency" not in job for job in workflow["jobs"].values())
+        for job_id, job in workflow["jobs"].items():
+            if name == "kernel-bump.yml" and job_id == "notify-on-failure":
+                assert job["concurrency"] == {
+                    "group": "mihomo-integrity-alert", "cancel-in-progress": False,
+                }
+            else:
+                assert "concurrency" not in job
 
 
 def test_release_repair_stamps_generation_before_writing_latest(work_dir):
@@ -1391,9 +1534,8 @@ def test_kernel_bump_amd64_validation_rechecks_live_latest():
     runs = "\n".join(str(step.get("run", "")) for step in job["steps"])
     assert "kernel_pin.py --apply" in runs
     assert '--tag "$TAG"' in runs
-    assert '--kernel-sha256 "$KERNEL_SHA256"' in runs
-    assert '--kernel-sha256-arm64 "$KERNEL_SHA256_ARM64"' in runs
-    assert "convert_mrs.py --verify-current-kernel" in runs
+    assert '--kernel-asset-digest "$KERNEL_ASSET_DIGEST"' in runs
+    assert "convert_mrs.py --verify-current-kernel --force-download" in runs
 
     steps = job["steps"]
     names = [step.get("name", "") for step in steps]
@@ -1413,10 +1555,8 @@ def test_kernel_bump_amd64_validation_rechecks_live_latest():
     assert "sys.exit(1)" in script
 
 
-@pytest.mark.parametrize("missing", ["kernel_sha256", "kernel_sha256_arm64"])
-def test_amd64_records_previous_tag_when_one_old_hash_needs_backfill(work_dir, missing):
-    metadata = {"pinned_version": "v1.0.0", "kernel_sha256": "a" * 64, "kernel_sha256_arm64": "b" * 64}
-    metadata[missing] = ""
+def test_amd64_records_previous_tag_when_old_digest_needs_backfill(work_dir):
+    metadata = {"pinned_version": "v1.0.0", "kernel_asset_digest": ""}
     (work_dir / "config.yaml").write_text(yaml.safe_dump({"mihomo": metadata}), encoding="utf-8")
     current = _step(load_workflow("kernel-bump.yml")["jobs"]["validate_amd64"], "记录当前钉扎版本")
 
@@ -1428,7 +1568,7 @@ def test_amd64_records_previous_tag_when_one_old_hash_needs_backfill(work_dir, m
 
 @pytest.mark.parametrize("current", ["v1.0.0", "v2.0.0"])
 def test_amd64_uses_latest_response_for_candidate_publication_time(work_dir, monkeypatch, current):
-    metadata = {"pinned_version": "v2.0.0", "kernel_sha256": "a" * 64, "kernel_sha256_arm64": "b" * 64}
+    metadata = {"pinned_version": "v2.0.0", "kernel_asset_digest": "sha256:" + "a" * 64}
     (work_dir / "config.yaml").write_text(yaml.safe_dump({"mihomo": metadata}), encoding="utf-8")
     requests = []
 
@@ -1451,11 +1591,11 @@ def test_amd64_uses_latest_response_for_candidate_publication_time(work_dir, mon
     assert requests == (["latest", current] if current == "v1.0.0" else ["latest"])
 
 
-def test_kernel_bump_commit_requires_both_architecture_validations():
+def test_kernel_bump_commit_requires_amd64_validation():
     workflow = load_workflow("kernel-bump.yml")
     commit = workflow["jobs"]["commit"]
-    assert commit["needs"] == ["prepare", "validate_arm64", "validate_amd64"]
-    assert "needs.validate_arm64.result == 'success'" in commit["if"]
+    assert commit["needs"] == ["prepare", "validate_amd64"]
+    assert all(job["runs-on"] == "ubuntu-latest" for job in workflow["jobs"].values())
     assert "needs.validate_amd64.result == 'success'" in commit["if"]
     assert commit["if"].endswith(DEFAULT_BRANCH_GATE)
 
@@ -1463,7 +1603,7 @@ def test_kernel_bump_commit_requires_both_architecture_validations():
 def test_kernel_bump_notify_tracks_amd64_result():
     workflow = load_workflow("kernel-bump.yml")
     notify = workflow["jobs"]["notify-on-failure"]
-    assert notify["needs"] == ["prepare", "validate_arm64", "validate_amd64", "commit"]
+    assert notify["needs"] == ["prepare", "validate_amd64", "commit"]
     step = notify["steps"][0]
     assert step["env"]["R_VALIDATE_AMD64"] == "${{ needs.validate_amd64.result }}"
     failed_gate, rest = step["run"].split("FAILED=1", 1)
