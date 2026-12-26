@@ -36,7 +36,7 @@ PUBLIC_IPV4 = "93.184.216.34"
 
 
 class FakeConnector:
-    """模拟连接器 resolver：默认把所有主机名解析成一个公网地址，可按主机名覆盖。"""
+    """默认解析成公网地址，可按主机名覆盖。"""
 
     def __init__(self, resolved=None):
         self.resolved = resolved
@@ -215,8 +215,6 @@ def test_public_ip_address_classification(address, allowed):
 
 
 class TestTargetAddressValidation:
-    """每一跳请求前按 IP 属性/端口/userinfo 校验，且主机名必须由连接器 resolver 解析后再判定。"""
-
     def redirect_to(self, location, resolved=None):
         session = FakeSession(
             [
@@ -343,7 +341,7 @@ class TestTargetAddressValidation:
 
         assert err is None
         assert content == b"example.com\n"
-        # 与 yarl 的 raw_host / 连接器 DNS 缓存键保持一致
+        # IDNA 编码必须与 yarl 的 DNS 缓存键一致。
         assert session.connector.queries == [("xn--bcher-kva.example", 443)]
 
     def test_ascii_hostname_is_passed_through_unchanged(self):
@@ -385,8 +383,6 @@ class TestTargetAddressValidation:
 
 
 class TestConnectorResolverPolicy:
-    """连接器实际使用的 resolver 必须逐次校验：非公网/混合/空结果一律拒绝。"""
-
     def resolver(self, batches):
         inner = _InnerResolver(batches)
         return main._PublicTargetResolver(inner), inner
@@ -623,7 +619,7 @@ class TestSourceTotalDeadline:
             try:
                 await asyncio.wait_for(started.wait(), timeout=1)
                 offset += budget
-                # 用不取消任务的超时兜底，避免把测试清理误判为产品取消。
+                # asyncio.wait 不取消任务，避免把测试清理误判为产品取消。
                 done, _ = await asyncio.wait({download}, timeout=1)
                 assert download in done, "下载未在校验预算耗尽后结束"
                 assert cancelled.is_set()
@@ -676,7 +672,6 @@ class TestSourceTotalDeadline:
         for call in session.calls:
             timeout = call["timeout"]
             assert 0 < timeout.total <= main.SOURCE_TOTAL_TIMEOUT
-            # 单次连接/读取仍受 network.timeout_seconds 上限约束，总超时只由剩余预算决定
             assert timeout.sock_connect == timeout.sock_read == min(main.TIMEOUT, timeout.total)
 
     def test_retry_after_beyond_deadline_is_not_waited(self, monkeypatch):
@@ -998,7 +993,6 @@ class TestProcessGroupUnrecognizedGate:
         count, errors = main.process_group(group, {0: b"# comment only\n", 1: b"good.com\n"})
         assert count == 1
         assert written[main.ensure_within_rulesets(group["path"])] == ["# Source: " + alive, "good.com"]
-        # 非空 raw 但解析为空必须显式失败一次，不再静默通过
         assert errors["parse"] == [(dead, "未解析出任何行（疑似空规则集或格式变更）")]
 
     def test_download_error_reason_is_preserved(self, monkeypatch):
@@ -1113,8 +1107,6 @@ class TestDownloadAll:
 
 
 class TestEmptySourceParseErrors:
-    """raw 非空但解析为空的成员各记一次 parse error；全空时不重复、空 raw 只汇总一次。"""
-
     DEAD = "https://raw.githubusercontent.com/o/r/empty.txt"
     ALIVE = "https://raw.githubusercontent.com/o/r/ads.txt"
     REASON = "未解析出任何行（疑似空规则集或格式变更）"
