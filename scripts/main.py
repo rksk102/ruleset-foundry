@@ -63,9 +63,8 @@ RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
 REDIRECT_STATUS = frozenset({301, 302, 303, 307, 308})
 MAX_REDIRECTS = 5
 
-# 单源总时限（秒）：重定向、重试、退避全部共享；不新增配置键，避免被上游拖住整轮任务。
+# 单源总时限（秒）：重定向、重试、退避全部共享。
 SOURCE_TOTAL_TIMEOUT = 90.0
-# 目标端口白名单：仅允许标准 HTTPS 端口，非预期端口一律拒绝。
 ALLOWED_TARGET_PORTS = frozenset({443})
 
 UNRECOGNIZED_MIN_LINES = 20
@@ -127,7 +126,7 @@ def _literal_ip(host):
 
 
 def _is_public_address(addr):
-    # ipaddress 的全局分类可能包含保留段和 IPv6 站点本地地址。
+    # is_global 不排除保留段和 IPv6 站点本地地址。
     return (
         addr.is_global
         and not addr.is_multicast
@@ -186,9 +185,8 @@ class _PublicTargetResolver(aiohttp.abc.AbstractResolver):
 async def _resolved_addresses(session, hostname, port):
     """用连接器实际使用的 resolver 解析目标地址（含连接器 DNS 缓存，缩小 rebinding 窗口）。
 
-    返回地址列表；无法验证（没有连接器/resolver、解析失败）返回 None 或空列表，由调用方 fail-closed。
-    临时 DNS 故障是例外：转成 aiohttp.ClientError 交给 download_one 的既有退避重试吸收；
-    安全拒绝（TargetResolutionRejected）不重试。
+    无法验证（没有连接器/resolver、解析失败）返回 None 或空列表，由调用方 fail-closed。
+    临时 DNS 故障转成 aiohttp.ClientError 交给 download_one 的退避重试；安全拒绝不重试。
     """
     connector = getattr(session, "connector", None)
     resolve_host = getattr(connector, "_resolve_host", None)
@@ -215,20 +213,18 @@ async def _resolved_addresses(session, hostname, port):
 async def check_request_target(session, url):
     """逐跳请求前校验目标地址，返回拒绝原因；None 表示放行。
 
-    拒绝条件：userinfo、非预期端口、非公网 IP 字面量，以及主机名按 IDNA 编码后由连接器 resolver
-    解析出的非公网地址。解析不到或没有可用 resolver 一律 fail-closed；只有临时解析故障
-    （OSError/ClientError）会向上抛出，交给 ``download_one`` 的退避重试。这里只是快速预检；来源下载
-    已禁用 trust_env 代理，实际连接由 ``_PublicTargetResolver`` 再次强制校验。
+    解析不到或没有可用 resolver 一律 fail-closed；只有临时解析故障
+    （OSError/ClientError）向上抛出交给退避重试。这里只是快速预检，
+    实际连接由 ``_PublicTargetResolver`` 再次强制校验。
     """
     display = redact_url_userinfo(url)
     try:
         parts = urlsplit(url)
         port = parts.port
     except ValueError:
-        # 异常文本会回显畸形 netloc（可能含密码前缀），只回报已脱敏的显示形式
+        # ValueError 文本含原始 netloc，可能带密码前缀，只回报脱敏形式。
         return f"目标 URL 端口或主机名非法: {display}"
     if display == USERINFO_HIDDEN_PLACEHOLDER:
-        # host:port 与畸形 userinfo 无法可靠区分，拒绝后才不会进入请求或产物日志
         return f"拒绝 userinfo 解析有歧义的目标地址: {display}"
     if parts.username is not None or parts.password is not None:
         return f"拒绝含 userinfo 的目标地址: {display}"
@@ -588,14 +584,13 @@ def _base_rel_path(task):
 def normalize_source_url(url):
     """规范化来源 URL 作为去重/比对键：去掉 userinfo、默认端口与片段。
 
-    这里只做结构归一化，不经过日志脱敏：畸形 userinfo 的遮蔽结果是整体替换的占位符，
-    而正常 URL（含显式 443、路径中的 `@`）必须保持原样。凭据安全由调用方在解析阶段拒绝。
+    只做结构归一化，不套用日志脱敏的整体遮蔽；凭据由调用方在解析阶段拒绝。
     """
     try:
         parts = urlsplit(str(url))
         port = parts.port
     except ValueError:
-        # 主机/端口部分无法解析时不做猜测，退回已遮蔽的显示形式（保证不含凭据）
+        # 无法解析时退回已遮蔽的显示形式，不猜测结构。
         return redact_url_userinfo(url)
     host = (parts.hostname or "").lower()
     if ":" in host:
@@ -610,7 +605,7 @@ def validate_source_url(url, line_no, line):
         parts = urlsplit(url)
         port = parts.port
     except ValueError:
-        # 异常文本会回显畸形 netloc（例如 "Port could not be cast ... '12'"），可能泄露密码前缀
+        # ValueError 文本含原始 netloc，可能带密码前缀，只回报脱敏形式。
         _fail_marker(line_no, display, "来源 URL 端口或主机名非法")
     if display == USERINFO_HIDDEN_PLACEHOLDER:
         _fail_marker(line_no, display, "来源 URL 的 userinfo 解析有歧义")
@@ -1078,7 +1073,7 @@ async def download_one(session, task):
                 if rejection:
                     warning(f"  {rejection}")
                     return (task, None, rejection)
-                # 校验耗时也属于单源总预算，ClientTimeout 必须用校验后的剩余预算
+                # 校验耗时计入单源总预算。
                 budget = remaining()
                 if budget <= 0:
                     return expire("目标地址校验后")
@@ -1086,7 +1081,6 @@ async def download_one(session, task):
                 headers["User-Agent"] = USER_AGENT
                 async with session.get(
                     url,
-                    # 总超时严格取剩余预算（绝不越过单源 deadline），单次连接/读取仍受配置上限约束
                     timeout=aiohttp.ClientTimeout(
                         total=budget,
                         sock_connect=min(TIMEOUT, budget),
@@ -1103,7 +1097,7 @@ async def download_one(session, task):
                         try:
                             next_url = urljoin(url, location)
                         except ValueError:
-                            # 解析异常可能包含上游 Location 中的未脱敏内容。
+                            # ValueError 文本含原始 Location，不得进入日志。
                             reason = "重定向 Location 解析失败"
                             warning(f"  {reason}")
                             return task, None, reason
@@ -1138,7 +1132,7 @@ async def download_one(session, task):
                         if not content:
                             warning(f"  空响应: {redact_url_userinfo(url)}")
                             return (task, None, "空响应")
-                        # 全量 NUL 检查 + 前 64 KB 采样解码；后段无 NUL 的二进制会进入解析并被未识别门禁拦下
+                        # 解码仅采样前 64 KB；后段无 NUL 的二进制由未识别门禁兜底。
                         if b"\x00" in content or not processor.is_text_data(processor.safe_decode(content[:65536])):
                             warning(f"  非文本响应: {redact_url_userinfo(url)}")
                             return (task, None, "非文本响应")
@@ -1158,7 +1152,6 @@ async def download_one(session, task):
                             f"（{MAX_RETRY_AFTER}s / {backoff_budget}s），拒绝提前重试: {redact_url_userinfo(url)}"
                         )
                         return (task, None, f"HTTP {resp.status}（Retry-After {delay}s 超过退避预算）")
-                    # 单次重试的退避等待也必须落在总时限内
                     if delay > remaining():
                         return expire(f"等待 {delay}s 退避")
                     warning(
@@ -1193,8 +1186,7 @@ async def download_one(session, task):
 
 
 async def download_all(tasks):
-    # 来源下载不信任环境代理（trust_env=False）：代理侧解析会让目标地址校验失去意义。
-    # 同时把连接器 resolver 包成公网白名单，任何一次实际解析（含预检后 DNS 重新解析）都会被校验。
+    # trust_env=False：环境代理侧的解析会绕开目标地址校验；resolver 再兜住预检后的重新解析。
     resolver = _PublicTargetResolver(aiohttp.DefaultResolver())
     connector = aiohttp.TCPConnector(limit=CONCURRENCY, limit_per_host=PER_HOST, resolver=resolver)
     try:

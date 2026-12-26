@@ -273,11 +273,7 @@ _HOSTS_COMMENT_RE = re.compile(r"\s#")
 
 
 class _HostsField(str):
-    """hosts 行展开出的单个候选。
-
-    字符串值保留原前缀以维持 parse_lines 契约；语义和原始字段单独保存，
-    防止字段里的 full:/domain: 等文本被二次解释为规则语法。
-    """
+    """字符串值保留原前缀以维持 parse_lines 契约；语义与字段单独保存，防止二次解释为语法。"""
 
     def __new__(cls, value, semantic, field):
         entry = super().__new__(cls, value)
@@ -298,8 +294,7 @@ def _split_semantic_prefix(text):
 def _split_hosts_line(line):
     """把 hosts 行拆成 (语义前缀原文, 语义, hostname 列表)；不是 hosts 行时返回 None。
 
-    行内注释以空白（含 tab）后的 # 起始，注释内容不进入候选。只有“本地地址 + 至少一个
-    hostname”才是 hosts 行，裸本地地址行保持原样交给后续清洗。
+    行内注释以空白后的 # 起始；裸本地地址行不算 hosts 行，原样交给后续清洗。
     """
     text = line.strip()
     comment = _HOSTS_COMMENT_RE.search(text)
@@ -320,12 +315,7 @@ def _split_hosts_line(line):
 
 
 def _expand_hosts_entries(lines):
-    """hosts 行（[语义前缀] 本地地址 + hostname...）展开为逐 hostname 的 _HostsField。
-
-    每个 hostname 保留原语义前缀，因此 exact/suffix 语义逐个生效，分母按 hostname 计；
-    每个字段恰好进入输出或计入一次丢弃，保持“输入 hostname 守恒”。非 hosts 行原样保留，
-    没有 hosts 行时不复制列表。
-    """
+    """hosts 行展开为逐 hostname 的 _HostsField：语义逐个生效，每个字段恰好输出或计一次丢弃。"""
     expanded = None
     for index, line in enumerate(lines):
         entry = _split_hosts_line(line)
@@ -522,7 +512,6 @@ def _analyze_and_process_domain(lines, domain_kind="exact"):
             continue
 
         if isinstance(item, _HostsField):
-            # 只消费原行语义和原始字段，字段里的前缀文本不再是语法
             _record_domain(item.field, item.semantic, domain_kind, stats, valid_domains)
             continue
 
@@ -599,7 +588,7 @@ def _analyze_and_process_domain(lines, domain_kind="exact"):
                 stats["unrecognized"] += 1
                 continue
             s = s[2:]
-            # ABP 的 ||domain^ 可无损表示为 mihomo 的 +. 后缀规则。
+            # ABP ||domain^ 无损映射为 mihomo 的 +. 后缀规则。
             semantic = "suffix"
         if "$" in s:
             modifiers = s.split("$", 1)[1]
@@ -678,7 +667,7 @@ def _ip_candidates(lines, stats):
     stats["unrecognized"] = getattr(lines, "yaml_errors", 0)
     for line in _expand_hosts_entries(lines):
         if isinstance(line, _HostsField):
-            # hosts 字段不是规则语法：逐字段交给 CIDR 解析报错，而非重新分类
+            # hosts 字段直接交给 CIDR 解析报错，不重新分类。
             candidates.append(line)
             continue
         kind, payload, type_name = classify_rule_line(line)

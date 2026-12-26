@@ -1,8 +1,7 @@
 """托管 Renovate 配置的自动合并边界与内核原子升级契约。
 
-regex 提取与 autoReplace 按 Renovate 源码语义在本地模拟（JS 命名组转 Python 语法、noEscape 模板最小求值）。
-JSONata 表达式的真实引擎求值属于迁移验证证据，不依赖 CI 未提供的 Node 工具；
-真实托管引擎、GitHub 权限与合并行为不在本测试证明范围内。
+regex 提取与 autoReplace 在本地按 Renovate 源码语义模拟；JSONata 表达式、
+真实托管引擎与 GitHub 合并行为不在本测试证明范围内。
 """
 
 import json
@@ -26,7 +25,7 @@ def kernel_rule(update_types=None):
 
 
 def js_regex(pattern):
-    """RE2/JS 命名组语法 (?<name>…) 转为 Python (?P<name>…)；本配置不含其他 JS 专属语法。"""
+    """JS 命名组 (?<name>…) 转 Python (?P<name>…)；本配置不含其他 JS 专属语法。"""
     return re.compile(re.sub(r"\(\?<([A-Za-z]\w*)>", r"(?P<\1>", pattern))
 
 
@@ -35,7 +34,7 @@ def extract_kernel(content):
 
 
 def render_auto_replace(match, new_value, new_digest):
-    """按 doAutoReplace 的模板分支渲染：noEscape、仅替换已存在字段，不引入条件块。"""
+    """按 doAutoReplace 的 noEscape 语义渲染；仅支持无条件模板。"""
     template = KERNEL_MANAGER["autoReplaceStringTemplate"]
     assert "{{#if" not in template and "{{#unless" not in template, "本求值器只支持无条件模板"
     fields = {**match.groupdict(), "newValue": new_value, "newDigest": new_digest}
@@ -54,14 +53,15 @@ class TestAutomergePolicy:
             "python-dependencies", "python-dependencies-major", "github-actions",
             "github-actions-major", "mihomo-kernel",
         }
-        # 无 manager/datasource 限定的兜底 automerge 规则会扩大到未授权依赖，必须拒绝。
+        # 兜底 automerge 规则会扩大到未授权依赖，必须有 manager/datasource 限定。
         assert all(r.get("matchManagers") or r.get("matchDatasources") for r in automerge_rules)
 
-    def test_updates_keep_dashboard_without_approval_gate(self):
+    def test_updates_disable_dashboard_without_approval_gate(self):
         dashboard = RENOVATE["dependencyDashboard"]
         enabled = dashboard["enabled"] if isinstance(dashboard, dict) else dashboard
-        assert enabled is True
+        assert enabled is False
         assert RENOVATE["dependencyDashboardApproval"] is False
+        assert "suppressNotifications" not in RENOVATE
 
     def test_vulnerability_updates_are_enabled_for_manual_merge(self):
         assert RENOVATE["vulnerabilityAlerts"] == {"enabled": True, "automerge": False}
@@ -88,23 +88,49 @@ class TestAutomergePolicy:
 
 
 class TestDependencyScope:
-    """manager 白名单和 depType 选择器决定四组分组与独立工具更新是否按预期生效。"""
-
     def test_enabled_managers_cover_pyproject_actions_and_kernel_only(self):
         assert RENOVATE["enabledManagers"] == ["pep621", "github-actions", "custom.regex"]
         assert RENOVATE["branchPrefix"] == "renovate/"
 
     def test_four_dependency_groups_preserved(self):
-        grouped = {
-            (tuple(r["matchManagers"]), tuple(r["matchDepTypes"]), tuple(r["matchUpdateTypes"])): r["groupName"]
-            for r in RENOVATE["packageRules"]
+        # 整键比较：额外限制性选择器会缩小自动合并覆盖。
+        group_rules = {
+            r["groupName"]: r for r in RENOVATE["packageRules"]
             if "groupName" in r and "matchUpdateTypes" in r
         }
-        assert grouped == {
-            (("pep621",), ("project.dependencies", "dependency-groups"), ("minor", "patch")): "python-dependencies",
-            (("pep621",), ("project.dependencies", "dependency-groups"), ("major",)): "python-dependencies-major",
-            (("github-actions",), ("action", "workflow"), ("minor", "patch")): "github-actions",
-            (("github-actions",), ("action", "workflow"), ("major",)): "github-actions-major",
+        assert group_rules == {
+            "python-dependencies": {
+                "matchManagers": ["pep621"],
+                "matchDepTypes": ["project.dependencies", "dependency-groups"],
+                "matchUpdateTypes": ["minor", "patch"],
+                "matchJsonata": ["$not(isVulnerabilityAlert = true)"],
+                "groupName": "python-dependencies",
+                "automerge": True,
+            },
+            "python-dependencies-major": {
+                "matchManagers": ["pep621"],
+                "matchDepTypes": ["project.dependencies", "dependency-groups"],
+                "matchUpdateTypes": ["major"],
+                "matchJsonata": ["$not(isVulnerabilityAlert = true)"],
+                "groupName": "python-dependencies-major",
+                "automerge": True,
+            },
+            "github-actions": {
+                "matchManagers": ["github-actions"],
+                "matchDepTypes": ["action", "workflow", "uses-with", "docker", "container", "service"],
+                "matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest"],
+                "matchJsonata": ["$not(isVulnerabilityAlert = true)"],
+                "groupName": "github-actions",
+                "automerge": True,
+            },
+            "github-actions-major": {
+                "matchManagers": ["github-actions"],
+                "matchDepTypes": ["action", "workflow", "uses-with", "docker", "container", "service"],
+                "matchUpdateTypes": ["major"],
+                "matchJsonata": ["$not(isVulnerabilityAlert = true)"],
+                "groupName": "github-actions-major",
+                "automerge": True,
+            },
         }
 
     def test_python_runtime_floor_and_runner_labels_not_updated(self):
@@ -116,7 +142,7 @@ class TestDependencyScope:
     def test_setup_python_limited_to_current_minor(self):
         rule = next(r for r in RENOVATE["packageRules"] if "allowedVersions" in r)
         assert rule["matchDepTypes"] == ["uses-with"]
-        # setup-python 的 uses-with 依赖以仓库名作为 packageName，depName 才是 python。
+        # uses-with 依赖以仓库名作 packageName，depName 才是 python。
         assert rule["matchPackageNames"] == ["actions/python-versions"]
         pattern = re.compile(rule["allowedVersions"].strip("/"))
         action = yaml.safe_load(
@@ -135,7 +161,7 @@ class TestDependencyScope:
         assert "[project]" in pyproject_text and "dependencies = [" in pyproject_text
         assert "[dependency-groups]" in pyproject_text
         assert "optional-dependencies" not in pyproject_text, (
-            "新增 optional-dependencies 时须同步分组 depType，否则该类依赖脱离四个分组"
+            "新增 optional-dependencies 须同步分组 depType，否则脱离自动合并分组"
         )
 
     def test_seven_day_cooldown_strict_except_kernel(self):
@@ -148,8 +174,6 @@ class TestDependencyScope:
 
 
 class TestKernelAtomicUpgrade:
-    """版本与资产摘要必须来自同一 Release 并在一次替换中同时写入；任何漂移样本都不得进入升级。"""
-
     def test_extracts_exactly_one_pinned_kernel_from_real_config(self):
         matches = extract_kernel(CONFIG_TEXT)
         assert len(matches) == 1
@@ -176,7 +200,7 @@ class TestKernelAtomicUpgrade:
         assert reextracted[0].group("currentDigest") == new_digest
         assert reextracted[0].group("registryUrl") == match.group("registryUrl")
         assert updated.replace(reextracted[0].group(0), "") == CONFIG_TEXT.replace(match.group(0), ""), (
-            "kernel_pin 的白名单校验要求 pin 行以外逐字节保留"
+            "kernel_pin 白名单要求 pin 行以外逐字节保留"
         )
         parsed = yaml.safe_load(updated)
         expected = yaml.safe_load(CONFIG_TEXT)
@@ -214,11 +238,7 @@ class TestKernelAtomicUpgrade:
         assert kernel_rule()["rollbackPrs"] is False
 
     def test_transform_binds_version_and_digest_to_the_same_release(self):
-        """静态契约：字段绑定与全部拒绝谓词必须存在；表达式求值行为由迁移验证用真实 JSONata 引擎取证。
-
-        $type 守卫不可删除：draft/prerelease/digest 缺失或非字符串时 $contains 直接抛错，
-        整个 datasource 查询失败而不是空候选，会掩盖上游异常。
-        """
+        """$type 守卫不可删除：字段缺失或非字符串时 $contains 抛错会使整个 datasource 查询失败，掩盖上游异常。"""
         transform = RENOVATE["customDatasources"]["mihomo"]["transformTemplates"][0]
         for required in (
             "'version': $tag",

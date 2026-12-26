@@ -1,14 +1,10 @@
 """对账 `artifacts` 分支 tree 与本轮产物文件。
 
-发布流水线在决定跳过产物推送前，必须证明分支的实际内容与本轮产物一致；
-`.product-sha256` 标记只是一份声明，不能当作内容证明。本模块给出可测试的
-最小对账：递归 tree 的路径集合、普通 blob 类型与逐文件原始字节。
-
-公开分支承载规则产物和下载清单：TXT 根目录的 `products.manifest` 仅用于发布校验，
-既不要求出现在分支中，也不允许继续留在分支里（残留即视为多余文件重推）。
+`.product-sha256` 标记只是声明，跳过产物推送前必须逐字节对账；
+TXT 根目录的 `products.manifest` 仅用于发布校验，残留在分支里视为多余文件。
 
 退出码：0 = 完全一致；10 = 内容不一致（调用方应重推）；2 = 无法完成对账
-（读取/解析/git 调用失败，调用方必须 fail-closed，不能当作一致或跳过）。
+（调用方必须 fail-closed，不能当作一致或跳过）。
 """
 
 import argparse
@@ -24,10 +20,8 @@ MISMATCH_EXIT = 10
 ERROR_EXIT = 2
 REGULAR_BLOB_MODES = frozenset({"100644", "100755"})
 DEFAULT_MARKER = ".product-sha256"
-# 分支根目录允许出现的控制文件：忽略规则与产品哈希标记（标记名可由 --marker 指定）。
 GITIGNORE = ".gitignore"
-# 必须与 scripts/manifest.MANIFEST_NAME 一致；仅 TXT 根目录下的清单不发布，
-# 嵌套同名文件仍必须逐字节对账。
+# 必须与 scripts/manifest.MANIFEST_NAME 一致；仅 TXT 根目录的清单豁免，嵌套同名文件仍对账。
 MANIFEST_NAME = "products.manifest"
 
 
@@ -63,7 +57,7 @@ def repository_root():
 
 
 def object_format():
-    """仓库对象格式（sha1/sha256），用于按字节复算 blob 对象 ID。"""
+    """按字节复算 blob 对象 ID 需要仓库实际对象格式（sha1/sha256）。"""
     name = _git("rev-parse", "--show-object-format").strip()
     if name not in ("sha1", "sha256"):
         raise TreeError(f"不支持的对象格式: {name!r}")
@@ -71,7 +65,6 @@ def object_format():
 
 
 def list_tree(ref):
-    """递归列出 ref 的全部 tree 条目（路径相对工作区根目录）。"""
     output = _git("ls-tree", "-r", "-l", "-z", "--full-tree", ref)
     entries = []
     for record in output.split("\0"):
@@ -96,7 +89,6 @@ def list_tree(ref):
 
 
 def _root_key(path, root):
-    """把路径换算为工作区根目录相对路径，与 tree 条目路径同形。"""
     try:
         return Path(path).resolve().relative_to(Path(root).resolve()).as_posix()
     except ValueError as exc:
@@ -104,7 +96,6 @@ def _root_key(path, root):
 
 
 def collect_local_files(dirs, root):
-    """收集本地产物的路径 -> 文件映射，键与 tree 路径同形（相对工作区根目录）。"""
     files = {}
     root = Path(root).resolve()
     for name in dirs:
@@ -123,7 +114,6 @@ def collect_local_files(dirs, root):
 
 
 def published_local_files(txt_dir, mrs_dir, root):
-    """本地产物中应当出现在公开分支的文件；TXT 根目录的产品清单不发布。"""
     files = collect_local_files((txt_dir, mrs_dir), root)
     files.pop(_root_key(Path(txt_dir) / MANIFEST_NAME, root), None)
     return files

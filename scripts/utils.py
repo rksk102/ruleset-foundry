@@ -135,10 +135,8 @@ USERINFO_HIDDEN_PLACEHOLDER = "<URL 已隐藏：userinfo 可能被 / ? # 截断>
 def _userinfo_split_by_path_separator(url):
     """True 当 authority 内没有 `@`、但路径/查询/片段里有 `@`，且 authority 含 `:`。
 
-    `https://acct:s3cr3t/pass@host/x` 这类畸形 URL 的密码会被 urlsplit 截断成 "s3cr3t"，
-    残余部分落进 path；若截断点恰好是数字（`https://acct:12/cd@host/x`），残余还会被当成
-    合法端口。host:port 与 user:password 在语法上不可区分，任何"解析后重新拼接"的显示方式
-    都可能回显密码或其前缀，只能整体遮蔽。
+    此类畸形 URL 的密码会被 urlsplit 截进 path，截断点为数字时还会被当成合法端口；
+    host:port 与 user:password 语法上不可区分，解析后重拼可能回显密码，只能整体遮蔽。
     """
     text = str(url)
     scheme_end = text.find("://")
@@ -335,7 +333,7 @@ def _is_suffix(short, long):
 
 
 def _wildcard_covers(pattern_stars, pattern_fixed, entry):
-    """判断 `*^n.fixed` 通配模式是否覆盖一个具体条目（通配符条目不参与）。"""
+    """`*^n.fixed` 是否覆盖具体条目；通配符条目不参与。"""
     if entry.startswith("*."):
         return False
     if entry.startswith("+."):
@@ -418,7 +416,7 @@ class DomainTrie:
                     yield from records
 
     def covering_wildcard(self, entry):
-        """返回覆盖该具体条目的通配模式（`*.d` 单级语义），无则 None。"""
+        """返回覆盖该具体条目的通配模式（`*.d` 单级语义）；通配符输入或无覆盖时为 None。"""
         if entry.startswith("*."):
             return None
         best = None

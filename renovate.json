@@ -12,7 +12,7 @@
   "minimumReleaseAge": "7 days",
   "internalChecksFilter": "strict",
   "dependencyDashboard": {
-    "enabled": true
+    "enabled": false
   },
   "dependencyDashboardApproval": false,
   "automerge": false,
@@ -74,15 +74,15 @@
     },
     {
       "matchManagers": ["github-actions"],
-      "matchDepTypes": ["action", "workflow"],
-      "matchUpdateTypes": ["minor", "patch"],
+      "matchDepTypes": ["action", "workflow", "uses-with", "docker", "container", "service"],
+      "matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest"],
       "matchJsonata": ["$not(isVulnerabilityAlert = true)"],
       "groupName": "github-actions",
       "automerge": true
     },
     {
       "matchManagers": ["github-actions"],
-      "matchDepTypes": ["action", "workflow"],
+      "matchDepTypes": ["action", "workflow", "uses-with", "docker", "container", "service"],
       "matchUpdateTypes": ["major"],
       "matchJsonata": ["$not(isVulnerabilityAlert = true)"],
       "groupName": "github-actions-major",
