@@ -416,7 +416,7 @@ class DomainTrie:
                     yield from records
 
     def covering_wildcard(self, entry):
-        """返回覆盖该条目的通配模式；`*.d` 按单级语义，无则 None。"""
+        """返回覆盖该具体条目的通配模式（`*.d` 单级语义）；通配符输入或无覆盖时为 None。"""
         if entry.startswith("*."):
             return None
         best = None
