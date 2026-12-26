@@ -57,11 +57,12 @@ class TestAutomergePolicy:
         # 无 manager/datasource 限定的兜底 automerge 规则会扩大到未授权依赖，必须拒绝。
         assert all(r.get("matchManagers") or r.get("matchDatasources") for r in automerge_rules)
 
-    def test_updates_keep_dashboard_without_approval_gate(self):
+    def test_updates_disable_dashboard_without_approval_gate(self):
         dashboard = RENOVATE["dependencyDashboard"]
         enabled = dashboard["enabled"] if isinstance(dashboard, dict) else dashboard
-        assert enabled is True
+        assert enabled is False
         assert RENOVATE["dependencyDashboardApproval"] is False
+        assert "suppressNotifications" not in RENOVATE
 
     def test_vulnerability_updates_are_enabled_for_manual_merge(self):
         assert RENOVATE["vulnerabilityAlerts"] == {"enabled": True, "automerge": False}
@@ -103,8 +104,10 @@ class TestDependencyScope:
         assert grouped == {
             (("pep621",), ("project.dependencies", "dependency-groups"), ("minor", "patch")): "python-dependencies",
             (("pep621",), ("project.dependencies", "dependency-groups"), ("major",)): "python-dependencies-major",
-            (("github-actions",), ("action", "workflow"), ("minor", "patch")): "github-actions",
-            (("github-actions",), ("action", "workflow"), ("major",)): "github-actions-major",
+            (("github-actions",), ("action", "workflow", "uses-with", "docker", "container", "service"),
+             ("minor", "patch", "digest", "pin", "pinDigest")): "github-actions",
+            (("github-actions",), ("action", "workflow", "uses-with", "docker", "container", "service"),
+             ("major",)): "github-actions-major",
         }
 
     def test_python_runtime_floor_and_runner_labels_not_updated(self):
