@@ -96,7 +96,19 @@ def workspace_product_bytes(work_dir):
         for path in sorted((work_dir / folder).rglob(f"*{ext}")):
             rel = path.relative_to(work_dir).as_posix()
             files[rel] = path.read_bytes()
+    for rel in (*release_handler.DISTRIBUTION_FILES, release_handler.SOURCES_FILE):
+        path = work_dir / rel
+        if path.is_file():
+            files[rel] = path.read_bytes()
     return files
+
+
+def write_distribution_files(root):
+    (root / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+    (root / "THIRD-PARTY-NOTICES").write_text("third-party notices\n", encoding="utf-8")
+    (root / "LICENSES" / "GPL-3.0.txt").parent.mkdir(parents=True, exist_ok=True)
+    (root / "LICENSES" / "GPL-3.0.txt").write_text("GPL-3.0\n", encoding="utf-8")
+    (root / release_handler.SOURCES_FILE).write_text("https://example.test/rules.txt\n", encoding="utf-8")
 
 
 def remote_release_stub(
@@ -382,8 +394,15 @@ class TestNeedsPublishMode:
         assert capsys.readouterr().out.strip() == "true"
         assert any(release_planning_api.tag in " ".join(call) for call in release_planning_api.calls)
         assert release_planning_api.release is None
-        assert set(reads) == {Path("merged-rules/block/domain/A/x.txt"), Path("merged-rules-mrs/block/domain/A/x.mrs")}
-        assert len(reads) == 2
+        assert set(reads) == {
+            Path("LICENSE"),
+            Path("LICENSES/GPL-3.0.txt"),
+            Path("THIRD-PARTY-NOTICES"),
+            Path("merged-rules/block/domain/A/x.txt"),
+            Path("merged-rules-mrs/block/domain/A/x.mrs"),
+            Path("sources.urls"),
+        }
+        assert len(reads) == 6
 
     def test_latest_query_failure_fails_planning_without_republish_or_state_change(
         self, release_state, monkeypatch, capsys,
@@ -434,9 +453,14 @@ class TestNeedsPublishMode:
 
         assert capsys.readouterr().out.strip() == "false"
         assert set(product_reads) == {
-            Path("merged-rules-mrs/block/domain/A/x.mrs"), Path("merged-rules/block/domain/A/x.txt"),
+            Path("LICENSE"),
+            Path("LICENSES/GPL-3.0.txt"),
+            Path("THIRD-PARTY-NOTICES"),
+            Path("merged-rules-mrs/block/domain/A/x.mrs"),
+            Path("merged-rules/block/domain/A/x.txt"),
+            Path("sources.urls"),
         }
-        assert len(product_reads) == 2
+        assert len(product_reads) == 6
         assert sorted(asset_reads) == sorted(asset["id"] for asset in api.assets.values())
 
     @pytest.mark.parametrize("change", ["same-size-bytes", "new-file"])
@@ -615,6 +639,7 @@ def zip_workspace(work_dir, monkeypatch):
     monkeypatch.setattr(release_handler, "REPO_ROOT", "")
     monkeypatch.setattr(release_handler, "TARGET_CONFIG", {"merged-rules": ".txt", "merged-rules-mrs": ".mrs"})
     monkeypatch.chdir(work_dir)
+    write_distribution_files(work_dir)
     return work_dir
 
 
@@ -633,7 +658,20 @@ class TestZipTargetFiles:
         assert posix_paths(manifest["merged-rules-mrs"]) == ["merged-rules-mrs/A/x.mrs"]
         with zipfile.ZipFile(zip_name) as z:
             names = sorted(n.replace("\\", "/") for n in z.namelist())
-        assert names == ["merged-rules-mrs/A/x.mrs", "merged-rules/A/x.txt"]
+        assert names == [
+            "LICENSE",
+            "LICENSES/GPL-3.0.txt",
+            "THIRD-PARTY-NOTICES",
+            "merged-rules-mrs/A/x.mrs",
+            "merged-rules/A/x.txt",
+            "sources.urls",
+        ]
+        assert posix_paths(manifest["distribution"]) == [
+            "LICENSE",
+            "THIRD-PARTY-NOTICES",
+            "LICENSES/GPL-3.0.txt",
+            "sources.urls",
+        ]
 
     def test_missing_dir_skipped_not_fatal(self, zip_workspace):
         (zip_workspace / "merged-rules").mkdir()
@@ -642,6 +680,7 @@ class TestZipTargetFiles:
         _zip_name, manifest = release_handler.zip_target_files("2026-10-05")
 
         assert posix_paths(manifest["merged-rules"]) == ["merged-rules/a.txt"]
+        assert "distribution" in manifest
         assert "merged-rules-mrs" not in manifest
 
     def test_hidden_files_and_dirs_skipped(self, zip_workspace):
@@ -654,12 +693,24 @@ class TestZipTargetFiles:
         _zip_name, manifest = release_handler.zip_target_files("2026-10-05")
 
         assert posix_paths(manifest["merged-rules"]) == ["merged-rules/A/z.txt"]
+        assert "distribution" in manifest
 
     def test_no_files_exits_nonzero(self, zip_workspace):
         (zip_workspace / "merged-rules").mkdir()
         with pytest.raises(SystemExit) as exc:
             release_handler.zip_target_files("2026-10-05")
         assert exc.value.code == 1
+
+    def test_missing_distribution_file_exits_nonzero(self, zip_workspace):
+        (zip_workspace / "merged-rules" / "A").mkdir(parents=True)
+        (zip_workspace / "merged-rules" / "A" / "x.txt").write_bytes(b"x")
+        (zip_workspace / "THIRD-PARTY-NOTICES").unlink()
+
+        with pytest.raises(SystemExit) as exc:
+            release_handler.zip_target_files("2026-10-05")
+
+        assert exc.value.code == 1
+        assert not (zip_workspace / "merged-rules-2026-10-05.zip").exists()
 
     @pytest.mark.parametrize(
         ("limit_name", "value", "content"),
@@ -690,6 +741,7 @@ def publish_workspace(work_dir, monkeypatch):
     monkeypatch.setattr(release_handler, "CHANGE_DETECTION", True)
     monkeypatch.setattr(release_handler, "KEEP_DAYS", 3)
     write_paired_product(work_dir, "block/domain/A/x.txt")
+    write_distribution_files(work_dir)
     monkeypatch.chdir(work_dir)
     return work_dir
 

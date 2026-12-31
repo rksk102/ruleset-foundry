@@ -61,6 +61,10 @@ class TestDocumentedConfigAndWorkflow:
         text = gen_readme.make_static_sections()
         assert "gen_readme.py" in text
 
+    def test_notices_do_not_promise_a_hardcoded_snapshot_filename(self):
+        text = (ROOT / "THIRD-PARTY-NOTICES").read_text(encoding="utf-8")
+        assert "paths.sources_file" in text, "静态声明须指向配置项，否则自定义来源路径时指向不存在的文件"
+
 
 class TestReleaseRetentionContract:
     def test_static_sections_disclose_short_term_release_retention(self):

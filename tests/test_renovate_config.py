@@ -6,6 +6,7 @@ regex 提取与 autoReplace 在本地按 Renovate 源码语义模拟；JSONata �
 
 import json
 import re
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import yaml
@@ -39,6 +40,18 @@ def render_auto_replace(match, new_value, new_digest):
     assert "{{#if" not in template and "{{#unless" not in template, "本求值器只支持无条件模板"
     fields = {**match.groupdict(), "newValue": new_value, "newDigest": new_digest}
     return re.sub(r"\{\{\{(\w+)\}\}\}", lambda m: fields[m.group(1)], template)
+
+
+def docker_image_names():
+    """docker:// 依赖的 packageName 保留 registry 前缀，去掉 tag 与 digest。"""
+    names = set()
+    for path in sorted((REPO / ".github").rglob("*.yml")):
+        names.update(re.findall(r"docker://([^\s:@]+)", path.read_text(encoding="utf-8")))
+    return names
+
+
+def matches_package_name(name, patterns):
+    return any(fnmatchcase(name.lower(), pattern.lower()) for pattern in patterns)
 
 
 class TestAutomergePolicy:
@@ -76,15 +89,8 @@ class TestAutomergePolicy:
     def test_lock_file_maintenance_disabled(self):
         assert RENOVATE["lockFileMaintenance"]["enabled"] is False
 
-    def test_weekly_monday_window_in_shanghai_timezone(self):
-        assert RENOVATE["timezone"] == "Asia/Shanghai"
-        schedules = RENOVATE["schedule"]
-        assert len(schedules) == 1
-        minute, hour, dom, month, dow = schedules[0].split()
-        assert minute == "*", "Renovate 拒绝非 * 分钟的 cron 表达式"
-        assert dow == "1" and dom == "*" and month == "*"
-        start, end = (int(part) for part in hour.split("-"))
-        assert 0 <= start < end <= 23
+    def test_branch_creation_is_not_held_by_a_schedule_window(self):
+        assert RENOVATE["schedule"] == ["at any time"], "cron 窗口会把满龄更新压到窗口内才发 PR"
 
 
 class TestDependencyScope:
@@ -164,13 +170,27 @@ class TestDependencyScope:
             "新增 optional-dependencies 须同步分组 depType，否则脱离自动合并分组"
         )
 
-    def test_seven_day_cooldown_strict_except_kernel(self):
+    def test_seven_day_cooldown_strict_except_kernel_and_timestampless_registry(self):
         assert RENOVATE["minimumReleaseAge"] == "7 days"
         assert RENOVATE["internalChecksFilter"] == "strict"
         cooldown_rules = [r for r in RENOVATE["packageRules"] if "minimumReleaseAge" in r]
-        assert len(cooldown_rules) == 1
-        assert cooldown_rules[0]["matchDatasources"] == ["custom.mihomo"]
-        assert cooldown_rules[0]["minimumReleaseAge"] is None
+        assert len(cooldown_rules) == 2
+        assert all(r["minimumReleaseAge"] is None for r in cooldown_rules)
+        exempted = {tuple(r["matchDatasources"]) for r in cooldown_rules}
+        assert exempted == {("custom.mihomo",), ("docker",)}
+        registry_rule = next(r for r in cooldown_rules if r["matchDatasources"] == ["docker"])
+        assert registry_rule["matchManagers"] == ["github-actions"]
+        assert "automerge" not in registry_rule, "冷却豁免不得同时扩大自动合并授权"
+
+    def test_registry_cooldown_exemption_spares_images_with_release_timestamps(self):
+        registry_rule = next(
+            r for r in RENOVATE["packageRules"] if r.get("matchDatasources") == ["docker"]
+        )
+        images = docker_image_names()
+        exempt = {name for name in images if matches_package_name(name, registry_rule["matchPackageNames"])}
+        assert exempt == {"ghcr.io/google/osv-scanner-action"}
+        # Docker Hub 提供 tag_last_pushed，仍须受七天冷却约束。
+        assert "rhysd/actionlint" in images - exempt
 
 
 class TestKernelAtomicUpgrade:

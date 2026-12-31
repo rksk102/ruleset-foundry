@@ -1,0 +1,29 @@
+ruleset-foundry 第三方规则数据说明
+
+本仓库的脚本与 GitHub Actions 工作流以根目录 LICENSE 中的 MIT License 发布。
+公开规则产物包含从下列上游项目获取、清洗、去重、合并并转换后的规则数据。
+这些规则数据按上游项目声明的 GNU General Public License version 3 发布，完整文本见
+LICENSES/GPL-3.0.txt。
+
+上游项目
+
+- MetaCubeX/meta-rules-dat
+  https://github.com/MetaCubeX/meta-rules-dat
+  许可证：GNU GPL v3
+- DustinWin/ruleset_geodata
+  https://github.com/DustinWin/ruleset_geodata
+  许可证：GNU GPL v3
+- Loyalsoldier/clash-rules
+  https://github.com/Loyalsoldier/clash-rules
+  许可证：GNU GPL v3
+- Loyalsoldier/v2ray-rules-dat
+  https://github.com/Loyalsoldier/v2ray-rules-dat
+  许可证：GNU GPL v3
+
+修改与来源
+
+- 本项目对上游文本执行解析、规范化、去重、显式合并和 mihomo TXT/MRS 转换。
+- 每个发布包都包含该次构建实际使用的来源 URL 快照，默认路径为 sources.urls，
+  实际路径以配置项 paths.sources_file 为准。
+- 上游项目名称、版权声明和许可证以对应上游仓库在构建时的声明为准。
+- 本文件不把上游规则数据重新声明为 MIT，也不替代上游项目的许可证文本。

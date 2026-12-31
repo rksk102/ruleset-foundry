@@ -223,7 +223,19 @@ class TestStaticSections:
         text = gen_readme.make_static_sections()
         assert "强制推送" in text
         assert "Releases" in text and "SHA256SUMS" in text
+        assert "THIRD-PARTY-NOTICES" in text
+        assert "LICENSES/GPL-3.0.txt" in text
         assert "SECURITY.md" in text
+
+    def test_names_the_configured_source_snapshot_path(self, monkeypatch):
+        monkeypatch.setattr(
+            gen_readme, "get", lambda *keys, default=None: (
+                "upstream/sources.txt" if keys == ("paths", "sources_file") else default
+            )
+        )
+        text = gen_readme.make_static_sections()
+        assert "upstream/sources.txt" in text
+        assert "`sources.urls`" not in text
 
 
 class TestIntro:

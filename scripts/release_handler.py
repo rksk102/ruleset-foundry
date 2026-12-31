@@ -34,6 +34,9 @@ from logger import (
 )
 from utils import (
     BEIJING_TZ,
+    DISTRIBUTION_FILES,
+    DISTRIBUTION_MANIFEST_KEY,
+    RELEASE_SUMS_NAME,
     anchor_cwd_to_repo_root,
     atomic_write,
     beijing_now,
@@ -49,6 +52,7 @@ try:
     RULESETS_DIR = get("paths", "rulesets_dir", default="rulesets")
     MERGED_DIR = get("paths", "merged_output_dir", default="merged-rules")
     MRS_DIR = get("paths", "mrs_output_dir", default="merged-rules-mrs")
+    SOURCES_FILE = get("paths", "sources_file", default="sources.urls")
     KEEP_DAYS = get("behavior", "release_keep_days", default=3)
     CHANGE_DETECTION = get("behavior", "release_change_detection", default=True)
     ALLOW_PARTIAL = get("behavior", "allow_partial", default=False)
@@ -60,11 +64,12 @@ TARGET_CONFIG = {
     MERGED_DIR: ".txt",
     MRS_DIR: ".mrs",
 }
+DISTRIBUTION_KEY = DISTRIBUTION_MANIFEST_KEY
 BASELINE_MISSING = "清单基线缺失"
 GH_TIMEOUT = 120
 ASSET_CONFIRM_ATTEMPTS = 3
 ASSET_CONFIRM_DELAY = 3
-SHA256SUMS_NAME = "SHA256SUMS"
+SHA256SUMS_NAME = RELEASE_SUMS_NAME
 MAX_ZIP_ENTRIES = 10000
 MAX_ZIP_ENTRY_SIZE = 64 * 1024 * 1024
 MAX_ZIP_TOTAL_SIZE = 512 * 1024 * 1024
@@ -170,6 +175,10 @@ def _local_product_paths():
                 path = os.path.join(root, file)
                 rel = os.path.relpath(path, REPO_ROOT).replace("\\", "/")
                 entries[path] = rel
+    for rel in (*DISTRIBUTION_FILES, SOURCES_FILE):
+        path = os.path.join(REPO_ROOT, rel)
+        if os.path.isfile(path) and not os.path.islink(path):
+            entries[path] = rel
     return entries
 
 
@@ -992,6 +1001,16 @@ def should_publish(release, release_tag, enabled, force=False):
 def validate_zip_inputs():
     entries = 0
     total_size = 0
+    product_entries = 0
+
+    missing = [
+        rel for rel in (*DISTRIBUTION_FILES, SOURCES_FILE)
+        if not os.path.isfile(os.path.join(REPO_ROOT, rel))
+        or os.path.islink(os.path.join(REPO_ROOT, rel))
+    ]
+    if missing:
+        return f"发布所需许可或来源文件缺失: {', '.join(missing)}"
+
     for folder, ext in TARGET_CONFIG.items():
         if not os.path.exists(folder):
             continue
@@ -1003,6 +1022,7 @@ def validate_zip_inputs():
                 path = os.path.join(root, file)
                 size = os.path.getsize(path)
                 entries += 1
+                product_entries += 1
                 total_size += size
                 if size > MAX_ZIP_ENTRY_SIZE:
                     return f"产物单文件超过 ZIP 条目上限 {MAX_ZIP_ENTRY_SIZE}: {path}（{size} 字节）"
@@ -1010,6 +1030,19 @@ def validate_zip_inputs():
                     return f"产物条目数超过 ZIP 上限 {MAX_ZIP_ENTRIES}"
                 if total_size > MAX_ZIP_TOTAL_SIZE:
                     return f"产物总大小超过 ZIP 解压上限 {MAX_ZIP_TOTAL_SIZE}"
+    for rel in (*DISTRIBUTION_FILES, SOURCES_FILE):
+        path = os.path.join(REPO_ROOT, rel)
+        size = os.path.getsize(path)
+        entries += 1
+        total_size += size
+        if size > MAX_ZIP_ENTRY_SIZE:
+            return f"许可或来源文件超过 ZIP 条目上限 {MAX_ZIP_ENTRY_SIZE}: {path}（{size} 字节）"
+        if entries > MAX_ZIP_ENTRIES:
+            return f"ZIP 条目数超过上限 {MAX_ZIP_ENTRIES}"
+        if total_size > MAX_ZIP_TOTAL_SIZE:
+            return f"ZIP 总大小超过上限 {MAX_ZIP_TOTAL_SIZE}"
+    if product_entries == 0:
+        return "没有找到匹配的规则产物"
     return None
 
 
@@ -1023,8 +1056,6 @@ def zip_target_files(asset_id):
     info(f"打包文件到 {zip_name}...")
 
     file_manifest = {}
-    total_files = 0
-
     with zipfile.ZipFile(zip_name, "w", zipfile.ZIP_DEFLATED) as zipf:
         for folder, ext in sorted(TARGET_CONFIG.items()):
             if not os.path.exists(folder):
@@ -1053,11 +1084,17 @@ def zip_target_files(asset_id):
                         with open(file_path, "rb") as source, zipf.open(entry, "w") as destination:
                             shutil.copyfileobj(source, destination)
                         file_manifest[folder].append(arcname)
-                        total_files += 1
 
-    if total_files == 0:
-        error("没有找到匹配的文件！")
-        sys.exit(1)
+        file_manifest[DISTRIBUTION_KEY] = []
+        for rel in (*DISTRIBUTION_FILES, SOURCES_FILE):
+            file_path = os.path.join(REPO_ROOT, rel)
+            entry = zipfile.ZipInfo(rel)
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            entry.create_system = 3
+            entry.external_attr = (stat.S_IFREG | 0o644) << 16
+            with open(file_path, "rb") as source, zipf.open(entry, "w") as destination:
+                shutil.copyfileobj(source, destination)
+            file_manifest[DISTRIBUTION_KEY].append(rel)
 
     zip_size = os.path.getsize(zip_name)
     if zip_size > MAX_ZIP_ASSET_BYTES:
@@ -1073,7 +1110,13 @@ def zip_target_files(asset_id):
 
 def write_sha256sums(zip_name, file_map, *, planning_products=None):
     """SHA256SUMS：zip 一行 + 各产物文件逐行，供用户 sha256sum -c 校验。"""
-    paths = [arcname.replace("\\", "/") for folder in TARGET_CONFIG for arcname in sorted(file_map.get(folder, []))]
+    paths = sorted(
+        {
+            arcname.replace("\\", "/")
+            for folder in file_map
+            for arcname in sorted(file_map.get(folder, []))
+        }
+    )
     if planning_products is None:
         product_hashes = {path: file_sha256(path) for path in paths}
     else:
@@ -1083,7 +1126,10 @@ def write_sha256sums(zip_name, file_map, *, planning_products=None):
 
 
 def _write_release_sums(zip_name, zip_digest, product_hashes):
-    lines = [f"{zip_digest}  {zip_name}", *(f"{digest}  {path}" for path, digest in product_hashes.items())]
+    lines = [
+        f"{zip_digest}  {zip_name}",
+        *(f"{digest}  {path}" for path, digest in sorted(product_hashes.items())),
+    ]
     atomic_write(SHA256SUMS_NAME, lines)
     return SHA256SUMS_NAME
 
@@ -1098,7 +1144,7 @@ def generate_release_notes(tag_date, tag_time, file_map):
     for folder, files in file_map.items():
         if files:
             ext = TARGET_CONFIG.get(folder, "")
-            icon = "[TXT]" if "txt" in ext else "[MRS]"
+            icon = "[TXT]" if "txt" in ext else "[MRS]" if "mrs" in ext else "[META]"
             details_md += f"#### {icon} {folder} ({len(files)})\n"
             files.sort()
             for f in files:

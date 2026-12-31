@@ -9,7 +9,7 @@ import pytest
 import release_handler
 from support import domain_mrs_bytes, ipcidr_mrs_bytes
 from support import write_text as write
-from test_release_handler import ReleaseState, current_expected_tag
+from test_release_handler import ReleaseState, current_expected_tag, write_distribution_files
 
 
 def mrs_of(entries):
@@ -118,6 +118,7 @@ class ReleaseRun:
             patch.setattr(release_handler, "CHANGE_DETECTION", True)
             patch.setattr(release_handler, "KEEP_DAYS", 3)
             patch.chdir(self.root)
+            write_distribution_files(self.root)
             self.state = ReleaseState(self.root, current_expected_tag())
             patch.setenv("GITHUB_REPOSITORY", "rksk102/ruleset-foundry")
             patch.setenv("GITHUB_REF", "refs/heads/main")

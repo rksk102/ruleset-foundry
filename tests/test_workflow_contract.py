@@ -57,13 +57,17 @@ def test_artifacts_branch_marker_match_reconciles_actual_tree():
     script = step["run"]
     assert step["env"]["TXT_DIR"] == "${{ steps.product-paths.outputs.txt }}"
     assert step["env"]["MRS_DIR"] == "${{ steps.product-paths.outputs.mrs }}"
+    assert step["env"]["SOURCES_FILE"] == "${{ steps.product-paths.outputs.sources }}"
 
-    marker_equal = script.split('elif [ "$ARTIFACTS_HASH" != "$CURRENT" ]; then', 1)[1].split("fi", 1)[0]
+    # 按行首的 fi 收尾：参数里的 "fi"（如 --sources-file）不是分支结束。
+    marker_equal = script.split('elif [ "$ARTIFACTS_HASH" != "$CURRENT" ]; then', 1)[1]
+    marker_equal = re.split(r"^\s*fi\s*$", marker_equal, maxsplit=1, flags=re.M)[0]
     assert 'echo "changed=true" >> "$GITHUB_OUTPUT"' in marker_equal
     reconcile = marker_equal.split("else", 1)[1]
     assert re.search(
         r'python scripts/artifact_tree\.py --ref FETCH_HEAD \\\n'
-        r'\s*--txt-dir "\$TXT_DIR" --mrs-dir "\$MRS_DIR" --marker "\$ARTIFACTS_HASH_MARKER"',
+        r'\s*--txt-dir "\$TXT_DIR" --mrs-dir "\$MRS_DIR" --marker "\$ARTIFACTS_HASH_MARKER" \\\n'
+        r'\s*--sources-file "\$SOURCES_FILE"',
         reconcile,
     )
     assert 'if [ "$TREE_RC" -eq 0 ]; then' in reconcile
@@ -333,11 +337,16 @@ def test_pipeline_uses_configured_output_dirs_for_artifacts():
     )
     assert artifacts["env"]["TXT_DIR"] == "${{ steps.product-paths.outputs.txt }}"
     assert artifacts["env"]["MRS_DIR"] == "${{ steps.product-paths.outputs.mrs }}"
+    assert artifacts["env"]["SOURCES_FILE"] == "${{ steps.product-paths.outputs.sources }}"
     assert 'mkdir -p "$(dirname "$TXT_DIR")" "$(dirname "$MRS_DIR")"' in artifacts["run"]
     assert 'cp -r "${GITHUB_WORKSPACE}/${TXT_DIR}" "$TXT_DIR"' in artifacts["run"]
     assert 'cp -r "${GITHUB_WORKSPACE}/${MRS_DIR}" "$MRS_DIR"' in artifacts["run"]
+    assert 'cp "${GITHUB_WORKSPACE}/THIRD-PARTY-NOTICES" THIRD-PARTY-NOTICES' in artifacts["run"]
+    assert 'cp "${GITHUB_WORKSPACE}/LICENSES/GPL-3.0.txt" LICENSES/GPL-3.0.txt' in artifacts["run"]
+    assert 'cp "${GITHUB_WORKSPACE}/${SOURCES_FILE}" "$SOURCES_FILE"' in artifacts["run"]
     assert 'printf \'%s/\\n%s/\\n\' "$TXT_DIR" "$MRS_DIR" > .gitignore' in artifacts["run"]
-    assert 'git add -f "$TXT_DIR" "$MRS_DIR" README.md .gitignore' in artifacts["run"]
+    assert 'git add -f "$TXT_DIR" "$MRS_DIR" README.md LICENSE THIRD-PARTY-NOTICES' in artifacts["run"]
+    assert 'LICENSES/GPL-3.0.txt "$SOURCES_FILE" .gitignore' in artifacts["run"]
 
 
 def test_setup_python_env_pins_exact_patch_version():
@@ -735,6 +744,7 @@ def test_pipeline_resolves_configured_product_and_log_paths(work_dir, job_name, 
         "rulesets_dir": "products/base",
         "merged_output_dir": "products/text",
         "mrs_output_dir": "products/mrs",
+        "sources_file": "upstream/sources.txt",
         "log_dir": log_dir,
     }}
     (work_dir / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
@@ -745,7 +755,12 @@ def test_pipeline_resolves_configured_product_and_log_paths(work_dir, job_name, 
 
     assert result.returncode == 0, result.stdout + result.stderr
     outputs = dict(line.split("=", 1) for line in result.stdout.splitlines())
-    expected = {"rulesets": "products/base", "txt": "products/text", "mrs": "products/mrs"}
+    expected = {
+        "rulesets": "products/base",
+        "txt": "products/text",
+        "mrs": "products/mrs",
+        "sources": "upstream/sources.txt",
+    }
     if log_output is not None:
         expected["logs"] = log_output
     assert outputs == expected
@@ -754,6 +769,23 @@ def test_pipeline_resolves_configured_product_and_log_paths(work_dir, job_name, 
         assert upload["with"].get("include-hidden-files") is True
     assert upload["with"]["path"] == "./${{ steps.product-paths.outputs.logs }}/run-*.log"
     assert "steps.product-paths.outputs.logs != ''" in upload["if"]
+
+
+@pytest.mark.parametrize("job_name", ["build", "publish"])
+@pytest.mark.parametrize("separator", ["\n", "\r"], ids=["lf", "bare-cr"])
+def test_pipeline_rejects_multiline_sources_path_instead_of_emitting_broken_output(
+    work_dir, job_name, separator,
+):
+    # 裸 CR 在 Unix runner 不单独分行，与 LF 是不同的输出破坏方式。
+    config = {"paths": {"sources_file": f"upstream{separator}sources.txt"}}
+    (work_dir / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    job = load_workflow("pipeline.yml")["jobs"][job_name]
+    paths = _step(job, "解析产物目录")
+
+    result = _run_python_body(_heredoc_body(paths["run"]), cwd=work_dir)
+
+    assert result.returncode != 0, "多行路径必须使步骤失败，不能写出破坏 GITHUB_OUTPUT 的额外行"
+    assert "sources=" not in result.stdout
 
 
 def test_rulesets_artifact_upload_and_download_use_configured_path():
@@ -1101,6 +1133,11 @@ def test_publish_artifacts_writes_readme_and_rules_to_the_same_local_git_ref(gen
     (checkout / "merged-rules" / "a.txt").write_text("example.com\n", encoding="utf-8")
     (checkout / "merged-rules" / "products.manifest").write_text("build-only\n", encoding="utf-8")
     (checkout / "merged-rules-mrs" / "a.mrs").write_bytes(b"MRS")
+    (checkout / "LICENSES").mkdir()
+    (checkout / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    (checkout / "THIRD-PARTY-NOTICES").write_text("notices\n", encoding="utf-8")
+    (checkout / "LICENSES" / "GPL-3.0.txt").write_text("GPL\n", encoding="utf-8")
+    (checkout / "sources.urls").write_text("https://example.test/rules.txt\n", encoding="utf-8")
     script = _step(load_workflow("pipeline.yml")["jobs"]["publish"], "发布规则产物到 artifacts 分支")["run"]
     result = subprocess.run(
         ["bash", "-c", script], cwd=checkout, capture_output=True, text=True,
@@ -1112,11 +1149,15 @@ def test_publish_artifacts_writes_readme_and_rules_to_the_same_local_git_ref(gen
             "GITHUB_WORKSPACE": str(checkout), "GITHUB_OUTPUT": str(work_dir / "output"),
             "PUBLISH_EXPECTED_ARTIFACTS_OID": reconciled, "TMPDIR": str(work_dir),
             "TXT_DIR": "merged-rules", "MRS_DIR": "merged-rules-mrs",
+            "SOURCES_FILE": "sources.urls",
         },
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert _git(origin, "rev-parse", "main", "automation/release-state") == f"{built}\n{built}"
     assert _git(origin, "show", "artifacts:README.md") == "published inventory"
+    assert _git(origin, "show", "artifacts:THIRD-PARTY-NOTICES") == "notices"
+    assert _git(origin, "show", "artifacts:LICENSES/GPL-3.0.txt") == "GPL"
+    assert _git(origin, "show", "artifacts:sources.urls") == "https://example.test/rules.txt"
     assert _git(origin, "show", "artifacts:merged-rules/a.txt") == "example.com"
     assert "products.manifest" not in _git(origin, "ls-tree", "-r", "--name-only", "artifacts")
 

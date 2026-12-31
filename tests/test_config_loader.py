@@ -254,6 +254,68 @@ class TestPathRelationshipValidation:
         assert cfg["paths"]["mrs_output_dir"] == "merged-rules-mrs"
 
 
+class TestDistributionPathReservation:
+    @pytest.mark.parametrize(
+        "body",
+        [
+            path_config({"sources_file": "LICENSE"}),
+            path_config({"sources_file": "licenses//gpl-3.0.txt"}),
+            path_config({"merged_output_dir": "LICENSES"}),
+            path_config({"rulesets_dir": "LICENSE"}),
+            path_config({"merged_output_dir": "distribution"}),
+        ],
+        ids=[
+            "sources-over-license", "sources-normalized-case-and-separator",
+            "output-contains-license-dir", "output-is-license-file",
+            "output-is-manifest-key",
+        ],
+    )
+    def test_paths_colliding_with_distribution_files_are_rejected(self, work_dir, monkeypatch, body):
+        use_config(work_dir, monkeypatch, body)
+        with pytest.raises(config_loader.ConfigError, match="分发文件"):
+            config_loader.load_config()
+
+    def test_sources_snapshot_may_share_directory_with_license_text(self, work_dir, monkeypatch):
+        use_config(work_dir, monkeypatch, path_config({"sources_file": "LICENSES/sources.urls"}))
+        cfg = config_loader.load_config()
+        assert cfg["paths"]["sources_file"] == "LICENSES/sources.urls"
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            path_config({"sources_file": "README.md"}),
+            path_config({"sources_file": ".gitignore"}),
+            path_config({"sources_file": ".product-sha256"}),
+            path_config({"sources_file": "sha256sums"}),
+            path_config({"merged_output_dir": "SHA256SUMS"}),
+        ],
+        ids=[
+            "sources-over-inventory", "sources-over-gitignore", "sources-over-marker",
+            "sources-over-checksums", "output-contains-checksums",
+        ],
+    )
+    def test_paths_colliding_with_publish_control_files_are_rejected(self, work_dir, monkeypatch, body):
+        use_config(work_dir, monkeypatch, body)
+        with pytest.raises(config_loader.ConfigError, match="分发文件"):
+            config_loader.load_config()
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            path_config({"sources_file": "-sources.urls"}),
+            path_config({"merged_output_dir": "-merged"}),
+            path_config({"log_dir": "nested/-logs"}),
+        ],
+        ids=["sources-leading-dash", "output-leading-dash", "nested-segment-leading-dash"],
+    )
+    def test_leading_dash_paths_are_rejected_before_reaching_shell_and_argparse(
+        self, work_dir, monkeypatch, body,
+    ):
+        use_config(work_dir, monkeypatch, body)
+        with pytest.raises(config_loader.ConfigError, match="'-'"):
+            config_loader.load_config()
+
+
 class TestResolvedConfigPaths:
     def prepare(self, work_dir, monkeypatch):
         root = work_dir / "repo"

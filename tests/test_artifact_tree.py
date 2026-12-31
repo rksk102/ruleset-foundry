@@ -7,6 +7,7 @@ from pathlib import Path
 import artifact_tree
 import manifest
 import pytest
+import utils
 
 REPO = Path(__file__).resolve().parent.parent
 PRODUCT_TXT = "merged-rules"
@@ -91,6 +92,30 @@ def repo(work_dir):
 def test_identical_products_match(repo, monkeypatch):
     monkeypatch.chdir(repo)
     assert run() == 0
+
+
+def publish_distribution_files(repo, sources_file="sources.urls"):
+    for rel in (*utils.DISTRIBUTION_FILES, sources_file):
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"{rel}\n", encoding="utf-8")
+    commit_all(repo)
+
+
+def test_published_distribution_files_are_reconciled(repo, monkeypatch):
+    publish_distribution_files(repo)
+    monkeypatch.chdir(repo)
+    assert run("--sources-file", "sources.urls") == 0, "分发文件已在分支上，内容一致时不得判为多余文件而重推"
+
+
+def test_distribution_file_content_drift_is_mismatch(repo, monkeypatch):
+    publish_distribution_files(repo)
+    monkeypatch.chdir(repo)
+    (repo / "THIRD-PARTY-NOTICES").write_text("tampered\n", encoding="utf-8")
+    assert run("--sources-file", "sources.urls") == artifact_tree.MISMATCH_EXIT
+    (repo / "THIRD-PARTY-NOTICES").write_text("THIRD-PARTY-NOTICES\n", encoding="utf-8")
+    (repo / "sources.urls").write_text("https://example.test/changed\n", encoding="utf-8")
+    assert run("--sources-file", "sources.urls") == artifact_tree.MISMATCH_EXIT
 
 
 def test_inventory_drift_requires_repush_even_when_product_marker_matches(repo, monkeypatch):
