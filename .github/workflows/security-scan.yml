@@ -97,7 +97,7 @@ jobs:
           BASH
       - name: "Run scanner"
         id: scan
-        uses: docker://ghcr.io/google/osv-scanner-action:v2.7.1@sha256:3fa25659351c9a5527b30d73b6f3c2ee0bcac106d6220948211d87379d08f243
+        uses: docker://ghcr.io/google/osv-scanner-action:v2.8.1@sha256:126ac5c936e5bb0180f012faec3e6916e57fcf505dc333c6b5024fa9f7c19de9
         continue-on-error: true
         env:
           GOTOOLCHAIN: auto
@@ -136,7 +136,7 @@ jobs:
           PY
       - name: "Run osv-scanner-reporter"
         id: reporter
-        uses: docker://ghcr.io/google/osv-scanner-action:v2.7.1@sha256:3fa25659351c9a5527b30d73b6f3c2ee0bcac106d6220948211d87379d08f243
+        uses: docker://ghcr.io/google/osv-scanner-action:v2.8.1@sha256:126ac5c936e5bb0180f012faec3e6916e57fcf505dc333c6b5024fa9f7c19de9
         with:
           entrypoint: /root/osv-reporter
           args: |-
