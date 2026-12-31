@@ -34,6 +34,8 @@ from logger import (
 )
 from utils import (
     BEIJING_TZ,
+    DISTRIBUTION_FILES,
+    DISTRIBUTION_MANIFEST_KEY,
     anchor_cwd_to_repo_root,
     atomic_write,
     beijing_now,
@@ -61,12 +63,7 @@ TARGET_CONFIG = {
     MERGED_DIR: ".txt",
     MRS_DIR: ".mrs",
 }
-DISTRIBUTION_KEY = "distribution"
-DISTRIBUTION_FILES = (
-    "LICENSE",
-    "THIRD-PARTY-NOTICES",
-    "LICENSES/GPL-3.0.txt",
-)
+DISTRIBUTION_KEY = DISTRIBUTION_MANIFEST_KEY
 BASELINE_MISSING = "清单基线缺失"
 GH_TIMEOUT = 120
 ASSET_CONFIRM_ATTEMPTS = 3

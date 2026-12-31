@@ -57,13 +57,17 @@ def test_artifacts_branch_marker_match_reconciles_actual_tree():
     script = step["run"]
     assert step["env"]["TXT_DIR"] == "${{ steps.product-paths.outputs.txt }}"
     assert step["env"]["MRS_DIR"] == "${{ steps.product-paths.outputs.mrs }}"
+    assert step["env"]["SOURCES_FILE"] == "${{ steps.product-paths.outputs.sources }}"
 
-    marker_equal = script.split('elif [ "$ARTIFACTS_HASH" != "$CURRENT" ]; then', 1)[1].split("fi", 1)[0]
+    # 按行首的 fi 收尾：参数里的 "fi"（如 --sources-file）不是分支结束。
+    marker_equal = script.split('elif [ "$ARTIFACTS_HASH" != "$CURRENT" ]; then', 1)[1]
+    marker_equal = re.split(r"^\s*fi\s*$", marker_equal, maxsplit=1, flags=re.M)[0]
     assert 'echo "changed=true" >> "$GITHUB_OUTPUT"' in marker_equal
     reconcile = marker_equal.split("else", 1)[1]
     assert re.search(
         r'python scripts/artifact_tree\.py --ref FETCH_HEAD \\\n'
-        r'\s*--txt-dir "\$TXT_DIR" --mrs-dir "\$MRS_DIR" --marker "\$ARTIFACTS_HASH_MARKER"',
+        r'\s*--txt-dir "\$TXT_DIR" --mrs-dir "\$MRS_DIR" --marker "\$ARTIFACTS_HASH_MARKER" \\\n'
+        r'\s*--sources-file "\$SOURCES_FILE"',
         reconcile,
     )
     assert 'if [ "$TREE_RC" -eq 0 ]; then' in reconcile
@@ -740,6 +744,7 @@ def test_pipeline_resolves_configured_product_and_log_paths(work_dir, job_name, 
         "rulesets_dir": "products/base",
         "merged_output_dir": "products/text",
         "mrs_output_dir": "products/mrs",
+        "sources_file": "upstream/sources.txt",
         "log_dir": log_dir,
     }}
     (work_dir / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
@@ -754,7 +759,7 @@ def test_pipeline_resolves_configured_product_and_log_paths(work_dir, job_name, 
         "rulesets": "products/base",
         "txt": "products/text",
         "mrs": "products/mrs",
-        "sources": "sources.urls",
+        "sources": "upstream/sources.txt",
     }
     if log_output is not None:
         expected["logs"] = log_output
@@ -764,6 +769,23 @@ def test_pipeline_resolves_configured_product_and_log_paths(work_dir, job_name, 
         assert upload["with"].get("include-hidden-files") is True
     assert upload["with"]["path"] == "./${{ steps.product-paths.outputs.logs }}/run-*.log"
     assert "steps.product-paths.outputs.logs != ''" in upload["if"]
+
+
+@pytest.mark.parametrize("job_name", ["build", "publish"])
+@pytest.mark.parametrize("separator", ["\n", "\r"], ids=["lf", "bare-cr"])
+def test_pipeline_rejects_multiline_sources_path_instead_of_emitting_broken_output(
+    work_dir, job_name, separator,
+):
+    # 裸 CR 在 Unix runner 不单独分行，与 LF 是不同的输出破坏方式。
+    config = {"paths": {"sources_file": f"upstream{separator}sources.txt"}}
+    (work_dir / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    job = load_workflow("pipeline.yml")["jobs"][job_name]
+    paths = _step(job, "解析产物目录")
+
+    result = _run_python_body(_heredoc_body(paths["run"]), cwd=work_dir)
+
+    assert result.returncode != 0, "多行路径必须使步骤失败，不能写出破坏 GITHUB_OUTPUT 的额外行"
+    assert "sources=" not in result.stdout
 
 
 def test_rulesets_artifact_upload_and_download_use_configured_path():

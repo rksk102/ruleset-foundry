@@ -272,6 +272,7 @@ def make_static_sections(repo_name=None, branch=None, *, security_url="SECURITY.
     repo_name = repo_name or os.getenv("GITHUB_REPOSITORY") or DEFAULT_REPO_NAME
     branch = branch or os.getenv("ARTIFACTS_BRANCH") or DEFAULT_ARTIFACTS_BRANCH
     keep_days = get("behavior", "release_keep_days", default=3)
+    sources_file = get("paths", "sources_file", default="sources.urls")
     return f"""
 <details>
 <summary><b>规则语义：domain 写法对照</b>（点击展开）</summary>
@@ -303,7 +304,7 @@ Releases 仅适合**短期固定**：默认只保留最近 {keep_days} 天，过
 
 脚本与工作流以根目录 [LICENSE](LICENSE) 中的 MIT 许可发布。规则产物按上游规则数据的许可证分发，
 并随 `artifacts` 分支和 Release ZIP 提供 `THIRD-PARTY-NOTICES`、`LICENSES/GPL-3.0.txt`
-以及本次构建使用的 `sources.urls` 快照。规则内容来自上游项目，使用前请自行确认其许可与准确性。
+以及本次构建使用的 `{sources_file}` 快照。规则内容来自上游项目，使用前请自行确认其许可与准确性。
 漏洞请通过 [SECURITY.md]({security_url}) 的私密入口报告。
 
 ---

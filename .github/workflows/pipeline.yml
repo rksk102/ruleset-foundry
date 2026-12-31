@@ -235,6 +235,7 @@ jobs:
           ARTIFACTS_HASH_MARKER: .product-sha256
           TXT_DIR: ${{ steps.product-paths.outputs.txt }}
           MRS_DIR: ${{ steps.product-paths.outputs.mrs }}
+          SOURCES_FILE: ${{ steps.product-paths.outputs.sources }}
           GH_TOKEN: ${{ github.token }}
           SKIP_RELEASE: ${{ inputs.skip_release }}
           BASE_ARTIFACTS_OID: ${{ steps.publish-guard.outputs.oid }}
@@ -287,6 +288,7 @@ jobs:
                 set +e
                 python scripts/artifact_tree.py --ref FETCH_HEAD \
                   --txt-dir "$TXT_DIR" --mrs-dir "$MRS_DIR" --marker "$ARTIFACTS_HASH_MARKER" \
+                  --sources-file "$SOURCES_FILE" \
                   --readme "$RUNNER_TEMP/artifacts-readme.md"
                 TREE_RC=$?
                 set -e

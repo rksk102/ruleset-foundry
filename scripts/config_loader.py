@@ -4,7 +4,14 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import utils
-from utils import PROTECTED_TOP_LEVEL, RULE_TYPES, WINDOWS_RESERVED_NAMES, is_safe_component
+from utils import (
+    DISTRIBUTION_FILES,
+    DISTRIBUTION_MANIFEST_KEY,
+    PROTECTED_TOP_LEVEL,
+    RULE_TYPES,
+    WINDOWS_RESERVED_NAMES,
+    is_safe_component,
+)
 
 try:
     import yaml
@@ -191,6 +198,9 @@ def _validate_scalar(section, key, value):
         raise ConfigError(f"{section}.{key} 期望 {expected.__name__}，实际 {type(value).__name__}（{value!r}）")
     if expected is str and ((section, key) in _PATH_KEYS or section == "quickstart"):
         value = _validate_path_value(f"{section}.{key}", value)
+    # 来源快照必须原样写入工作流单行输出；log_dir 由工作流跳过多行值，来源路径没有该回退。
+    if (section, key) == ("paths", "sources_file") and ("\n" in value or "\r" in value):
+        raise ConfigError(f"{section}.{key} 不能包含换行（工作流单行输出无法原样编码）: {value!r}")
     if (section, key) == ("mihomo", "repo_api"):
         try:
             parts = urlsplit(value)
@@ -239,12 +249,39 @@ def _resolved_path_parts(label, value):
     return _casefold_path_parts(target.relative_to(utils.REPO_ROOT))
 
 
+def _validate_distribution_paths(cfg, entries):
+    """分发文件与其父目录必须保持可用：清空产物会 rm -rf 输出目录，打包会按固定路径写入。"""
+    reserved = [(rel, _casefold_path_parts(Path(rel))) for rel in DISTRIBUTION_FILES]
+    for label, value, parts, real in entries:
+        for rel, reserved_parts in reserved:
+            if _paths_overlap(parts, reserved_parts) or _paths_overlap(real, reserved_parts):
+                raise ConfigError(
+                    f"{label}={value!r} 与分发文件 {rel!r} 路径冲突："
+                    "输出目录不得等于或包含分发文件（含符号链接真实路径、大小写不敏感比较）"
+                )
+        if parts == (DISTRIBUTION_MANIFEST_KEY,) or real == (DISTRIBUTION_MANIFEST_KEY,):
+            raise ConfigError(
+                f"{label}={value!r} 与分发文件清单键 {DISTRIBUTION_MANIFEST_KEY!r} 冲突："
+                "同名输出目录会顶掉产物哈希"
+            )
+    sources_value = cfg["paths"]["sources_file"]
+    sources_parts = _casefold_path_parts(Path(sources_value))
+    sources_real = _resolved_path_parts("paths.sources_file", sources_value)
+    for rel, reserved_parts in reserved:
+        if sources_parts == reserved_parts or sources_real == reserved_parts:
+            raise ConfigError(
+                f"paths.sources_file={sources_value!r} 与分发文件 {rel!r} 路径冲突："
+                "来源快照不得覆盖许可证文件"
+            )
+
+
 def _validate_path_relationships(cfg):
     entries = []
     for section, key in _PATH_DIR_KEYS:
         value = cfg[section][key]
         label = f"{section}.{key}"
         entries.append((label, value, _casefold_path_parts(Path(value)), _resolved_path_parts(label, value)))
+    _validate_distribution_paths(cfg, entries)
     for pos, (label_a, value_a, parts_a, real_a) in enumerate(entries):
         for label_b, value_b, parts_b, real_b in entries[pos + 1 :]:
             if _paths_overlap(parts_a, parts_b) or _paths_overlap(real_a, real_b):

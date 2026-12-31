@@ -14,7 +14,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from utils import anchor_cwd_to_repo_root
+from utils import DISTRIBUTION_FILES, anchor_cwd_to_repo_root
 
 MISMATCH_EXIT = 10
 ERROR_EXIT = 2
@@ -113,9 +113,17 @@ def collect_local_files(dirs, root):
     return files
 
 
-def published_local_files(txt_dir, mrs_dir, root):
+def published_local_files(txt_dir, mrs_dir, root, sources_file=None):
     files = collect_local_files((txt_dir, mrs_dir), root)
     files.pop(_root_key(Path(txt_dir) / MANIFEST_NAME, root), None)
+    root_path = Path(root).resolve()
+    extra = (sources_file,) if sources_file else ()
+    for rel in (*DISTRIBUTION_FILES, *extra):
+        path = root_path / rel
+        if path.is_symlink():
+            raise TreeError(f"本地分发文件是符号链接: {rel}")
+        if path.is_file():
+            files[_root_key(path, root_path)] = path
     return files
 
 
@@ -174,12 +182,13 @@ def main(argv=None):
     parser.add_argument("--txt-dir", required=True, help="merged TXT 产物目录（相对工作区根目录）")
     parser.add_argument("--mrs-dir", required=True, help="MRS 产物目录（相对工作区根目录）")
     parser.add_argument("--marker", default=DEFAULT_MARKER, help="分支根目录的产品哈希标记文件")
+    parser.add_argument("--sources-file", help="随产物分发的来源快照路径（相对工作区根目录）")
     parser.add_argument("--readme", type=Path, help="对账本轮生成的产物清单")
     args = parser.parse_args(argv)
 
     try:
         root = repository_root()
-        local = published_local_files(args.txt_dir, args.mrs_dir, root)
+        local = published_local_files(args.txt_dir, args.mrs_dir, root, args.sources_file)
         if args.readme is not None:
             if not local:
                 raise TreeError("本地没有可对账的产物")
