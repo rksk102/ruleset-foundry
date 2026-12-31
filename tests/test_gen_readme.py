@@ -223,6 +223,9 @@ class TestStaticSections:
         text = gen_readme.make_static_sections()
         assert "强制推送" in text
         assert "Releases" in text and "SHA256SUMS" in text
+        assert "THIRD-PARTY-NOTICES" in text
+        assert "LICENSES/GPL-3.0.txt" in text
+        assert "sources.urls" in text
         assert "SECURITY.md" in text
 
 
