@@ -28,6 +28,17 @@ PROTECTED_TOP_LEVEL = {".git", ".github", "scripts", "tests", "state", "docs"}
 DISTRIBUTION_FILES = ("LICENSE", "THIRD-PARTY-NOTICES", "LICENSES/GPL-3.0.txt")
 # Release 清单用它归类上述文件，配置输出目录同名会顶掉产物哈希。
 DISTRIBUTION_MANIFEST_KEY = "distribution"
+# 发布流程按固定名写入的控制文件；来源快照同名会被静默覆盖。
+ARTIFACTS_INVENTORY_NAME = "README.md"
+ARTIFACTS_GITIGNORE_NAME = ".gitignore"
+ARTIFACTS_HASH_MARKER_NAME = ".product-sha256"
+RELEASE_SUMS_NAME = "SHA256SUMS"
+PUBLISH_CONTROL_FILES = (
+    ARTIFACTS_INVENTORY_NAME,
+    ARTIFACTS_GITIGNORE_NAME,
+    ARTIFACTS_HASH_MARKER_NAME,
+    RELEASE_SUMS_NAME,
+)
 
 
 def anchor_cwd_to_repo_root():

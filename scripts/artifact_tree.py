@@ -14,13 +14,18 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from utils import DISTRIBUTION_FILES, anchor_cwd_to_repo_root
+from utils import (
+    ARTIFACTS_GITIGNORE_NAME,
+    ARTIFACTS_HASH_MARKER_NAME,
+    DISTRIBUTION_FILES,
+    anchor_cwd_to_repo_root,
+)
 
 MISMATCH_EXIT = 10
 ERROR_EXIT = 2
 REGULAR_BLOB_MODES = frozenset({"100644", "100755"})
-DEFAULT_MARKER = ".product-sha256"
-GITIGNORE = ".gitignore"
+DEFAULT_MARKER = ARTIFACTS_HASH_MARKER_NAME
+GITIGNORE = ARTIFACTS_GITIGNORE_NAME
 # 必须与 scripts/manifest.MANIFEST_NAME 一致；仅 TXT 根目录的清单豁免，嵌套同名文件仍对账。
 MANIFEST_NAME = "products.manifest"
 

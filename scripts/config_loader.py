@@ -8,6 +8,7 @@ from utils import (
     DISTRIBUTION_FILES,
     DISTRIBUTION_MANIFEST_KEY,
     PROTECTED_TOP_LEVEL,
+    PUBLISH_CONTROL_FILES,
     RULE_TYPES,
     WINDOWS_RESERVED_NAMES,
     is_safe_component,
@@ -177,6 +178,8 @@ def _validate_path_value(label, value):
     for part in parts:
         if part != part.rstrip(" ."):
             raise ConfigError(f"{label} 的路径段不能以点或空格结尾（Windows 会视为同名目录）: {value!r}")
+        if part.startswith("-"):
+            raise ConfigError(f"{label} 的路径段不能以 '-' 开头（会被 shell 与 argparse 当作选项）: {value!r}")
         stem = part.rstrip(" .").split(".", 1)[0].upper()
         if stem in WINDOWS_RESERVED_NAMES:
             raise ConfigError(f"{label} 不能使用 Windows 保留设备名: {value!r}")
@@ -251,7 +254,10 @@ def _resolved_path_parts(label, value):
 
 def _validate_distribution_paths(cfg, entries):
     """分发文件与其父目录必须保持可用：清空产物会 rm -rf 输出目录，打包会按固定路径写入。"""
-    reserved = [(rel, _casefold_path_parts(Path(rel))) for rel in DISTRIBUTION_FILES]
+    reserved = [
+        (rel, _casefold_path_parts(Path(rel)))
+        for rel in (*DISTRIBUTION_FILES, *PUBLISH_CONTROL_FILES)
+    ]
     for label, value, parts, real in entries:
         for rel, reserved_parts in reserved:
             if _paths_overlap(parts, reserved_parts) or _paths_overlap(real, reserved_parts):
@@ -271,7 +277,7 @@ def _validate_distribution_paths(cfg, entries):
         if sources_parts == reserved_parts or sources_real == reserved_parts:
             raise ConfigError(
                 f"paths.sources_file={sources_value!r} 与分发文件 {rel!r} 路径冲突："
-                "来源快照不得覆盖许可证文件"
+                "来源快照不得覆盖许可证或发布控制文件"
             )
 
 
